@@ -86,7 +86,10 @@ impl ProxyRequest {
             }
             if let Some(value) = self.config["snell"].get("psk_override") {
                 if !value.is_null() && !value.as_str().is_some_and(|psk| !psk.trim().is_empty()) {
-                    return Err(InputError::new("INVALID_PROXY_CONFIG", "Snell PSK must be a nonblank string"));
+                    return Err(InputError::new(
+                        "INVALID_PROXY_CONFIG",
+                        "Snell PSK must be a nonblank string",
+                    ));
                 }
                 config["snell"]["psk_override"] = value.clone();
             }
