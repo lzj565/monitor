@@ -558,7 +558,7 @@ async fn a_finished_restore_leaves_no_scratch_file_behind() {
 fn connect(app: &App, id: i64, metrics: Value) -> tokio::sync::mpsc::Receiver<String> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let mut agent = crate::agent_ws::Agent::new(7, tx);
-    agent.metrics = metrics;
+    agent.metrics = serde_json::from_value(metrics).ok();
     agent.last_seen = Utc::now().timestamp();
     app.agents.write().unwrap().insert(id, agent);
     rx

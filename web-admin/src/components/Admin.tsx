@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react"
 import { Activity, ArrowUpCircle, Bell, Database, KeyRound, Import, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
 import { behind, outdatedAgents, type Node } from "@/lib/api"
 import { useVersions } from "./admin/hooks"
@@ -55,6 +56,20 @@ export function Admin({
   reloadMe: () => void
 }) {
   const { versions, reload } = useVersions()
+  // Below `md` the sections are one scrolling row about twice the width of a
+  // phone, so a page opened directly would otherwise have its button out of
+  // view. Only the row scrolls, never the window.
+  const navRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const nav = navRef.current
+    const current = nav?.querySelector<HTMLElement>("[aria-current=page]")
+    if (!nav || !current) return
+    const row = nav.getBoundingClientRect()
+    const button = current.getBoundingClientRect()
+    if (button.left < row.left || button.right > row.right) {
+      nav.scrollLeft += button.left - row.left - (row.width - button.width) / 2
+    }
+  }, [path])
   // One dot for both; the page separates them. Absent when switched off on that
   // page, or when the lookup failed and the page has nothing to say.
   const updates =
@@ -62,7 +77,7 @@ export function Admin({
     && (behind(versions.hub, versions.hub_latest) || outdatedAgents(nodes, versions.agent_latest).length > 0)
   return (
     <div className="flex flex-col gap-6 md:flex-row">
-      <nav className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
+      <nav ref={navRef} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
         {ADMIN_SECTIONS.map(({ path: to, label, icon: Icon }) => {
           const active = path === to
           return (
@@ -71,7 +86,7 @@ export function Admin({
               onClick={() => go(to)}
               aria-current={active ? "page" : undefined}
               className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${
-                active ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted"
+                active ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"
               }`}
             >
               <Icon className="size-4" />

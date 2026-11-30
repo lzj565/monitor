@@ -2,7 +2,11 @@ import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 import { api } from "@/lib/api"
 
-export type Settings = Record<string, string | boolean | number>
+export type Settings = Record<string, string | boolean | number | string[]>
+
+export const zonesOf = (s: Settings | null): string[] => Array.isArray(s?.timezones) ? s.timezones : []
+export const unresolvedOf = (s: Settings | null): string[] =>
+  Array.isArray(s?.timezones_unresolved) ? s.timezones_unresolved : []
 
 // Two pages write settings, and each loads only what it displays.
 export function useSettings(quiet = false) {
@@ -28,7 +32,7 @@ export function useSettings(quiet = false) {
         const fresh = await api<Settings>("/settings")
         setS((old) => {
           const next = { ...old }
-          for (const key of [...Object.keys(patch), "your_address"]) next[key] = fresh[key]
+          for (const key of [...Object.keys(patch), "your_address", "timezone_offset", "timezones_unresolved"]) next[key] = fresh[key]
           for (const [key, value] of Object.entries(fresh)) if (key.endsWith("_set")) next[key] = value
           return next
         })

@@ -202,10 +202,10 @@ impl Db {
     /// The chart's `task_id IN (assignments)` filter hides both afterwards, but
     /// does not prevent the write, its storage, or the id being reused.
     pub fn insert_pings(&self, node_id: i64, results: &[(i64, i64, i64)]) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut conn = self.batched()?;
+        let savepoint = conn.savepoint()?;
         {
-            let mut insert = tx.prepare_cached(
+            let mut insert = savepoint.prepare_cached(
                 "INSERT OR REPLACE INTO ping_record (node_id, task_id, ts, latency)
                  SELECT ?1, ?2, ?3, ?4
                  WHERE EXISTS (SELECT 1 FROM ping_node WHERE task_id = ?2 AND node_id = ?1)",
@@ -214,7 +214,7 @@ impl Db {
                 insert.execute(params![node_id, task_id, ts, latency])?;
             }
         }
-        tx.commit()?;
+        savepoint.commit()?;
         Ok(())
     }
 

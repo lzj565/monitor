@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import assert from "node:assert/strict"
-import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, groupsOf, ifaceChoice, ifaceSpec, inGroup, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
-import { addMonths } from "./format.ts"
+import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, gbOf, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
+import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -10,6 +10,26 @@ assert.equal(addMonths("2028-01-31", 1), "2028-02-29")
 assert.equal(addMonths("2026-03-10", 60), "2031-03-10")
 assert.equal(addMonths("2026-12-15", 12), "2027-12-15")
 assert.equal(addMonths("0026-11-20", 1), "0026-12-20")
+// The reset time travels as seconds from midnight; the box shows it to the second.
+assert.equal(clockTime(8 * 3600 + 30 * 60 + 17), "08:30:17")
+assert.equal(clockSeconds("08:30:17"), 30617)
+assert.equal(clockSeconds("23:59"), 86340, "a browser dropping :00 seconds")
+assert.equal(clockSeconds(""), 0)
+// Written as the hub's log line writes them.
+assert.equal(utcOffset(5 * 3600 + 45 * 60), "UTC+05:45")
+assert.equal(utcOffset(-(3 * 3600 + 30 * 60)), "UTC-03:30")
+assert.equal(utcOffset(0), "UTC+00:00")
+// Twice: the second pass reads the kept formatters, and the kept null for a name the browser does not know.
+for (let i = 0; i < 2; i++) {
+  assert.equal(zoneOffset("Asia/Kathmandu"), "UTC+05:45")
+  assert.equal(zoneOffset("UTC"), "UTC+00:00")
+  assert.equal(zoneOffset("Nowhere/Gone"), undefined)
+}
+// Chrome's ICU name for this browser's zone, offered as the name the hub lists.
+assert.equal(hubZoneName("Asia/Calcutta", ["UTC", "Asia/Colombo", "Asia/Kolkata"]), "Asia/Kolkata")
+assert.equal(hubZoneName("Asia/Shanghai", ["UTC", "Asia/Shanghai"]), "Asia/Shanghai")
+assert.equal(hubZoneName("Europe/Amsterdam", ["UTC", "Europe/Brussels"]), "Europe/Amsterdam", "not listed, kept for the hub to check")
+assert.equal(hubZoneName("", ["UTC"]), "")
 assert.deepEqual(changes({ public: true, price: 5 }, { price: 20 }), { price: 20 })
 assert.deepEqual(changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", month_tx: "3" }), { month_tx: "3" })
 assert.deepEqual(changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
@@ -55,11 +75,17 @@ assert.equal(behind("1.2.0", ""), false)
 // An emptied traffic field means the counter is not to be corrected. Sent as 0
 // it would clear a lifetime total, which must never decrease.
 const shown = { total_rx: "1.5", total_tx: "2", month_rx: "0.25", month_tx: "1" }
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "" }), {})
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "   " }), {})
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "0" }), { total_rx: 0 })
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_tx: "3" }), { total_tx: 3 * GIB })
-assert.deepEqual(trafficCorrection(shown, shown), {})
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "" }, GIB), {})
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "   " }, GIB), {})
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "0" }, GIB), { total_rx: 0 })
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_tx: "3" }, GIB), { total_tx: 3 * GIB })
+assert.deepEqual(trafficCorrection(shown, shown, GIB), {})
+// A provider counting in thousands: its GB is 10⁹ bytes, and so is what it shows.
+assert.equal(gbOf(1000), 1e9)
+assert.equal(gbOf(1024), GIB)
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_tx: "3" }, gbOf(1000)), { total_tx: 3e9 })
+assert.equal(bytes(1e12, undefined, 1000), "1.00 TB")
+assert.equal(bytes(1e12), "931 GB")
 // A long IPv6 keeps two groups each side; short ones and IPv4 are left whole,
 // and a :: in what is kept survives.
 assert.equal(shortAddress("2605:52c0:1:ca9:be24:11ff:fe84:2c48"), "2605:52c0…fe84:2c48")
@@ -163,6 +189,20 @@ for (const start of [close, [...close].reverse()]) {
 const twins = [{ id: 2, name: "备用机" }, { id: 1, name: "备用机" }]
 for (const start of [twins, [...twins].reverse()]) {
   assert.deepEqual(byName(start).map((n) => n.id), [1, 2])
+}
+
+// A row the hub listed while an order was held stays where the hub put it: a
+// node registered mid-drag first, a probe added last, a node created in a group
+// behind that group's last member even when the drag moved the next group ahead.
+// A row deleted meanwhile is skipped.
+{
+  const rows = (...ids: number[]) => ids.map((id) => ({ id }))
+  const kept = (ids: number[], hub: number[]) => keepOrder(ids, rows(...hub)).map((r) => r.id)
+  assert.deepEqual(kept([3, 1, 2], [9, 8, 1, 2, 3]), [9, 8, 3, 1, 2])
+  assert.deepEqual(kept([3, 1, 2], [1, 2, 3, 8, 9]), [3, 1, 2, 8, 9])
+  assert.deepEqual(kept([3, 4, 1, 2], [1, 2, 9, 8, 3, 4]), [3, 4, 1, 2, 9, 8])
+  assert.deepEqual(kept([3, 1, 2], [2, 3]), [3, 2])
+  assert.deepEqual(kept([], [2, 1]), [2, 1])
 }
 
 // Every chunk but the last can be aborted. Once the last lands the hub applies

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { ArrowDownAZ, CalendarClock, Copy, Download, Layers, Pencil, Plus, Server, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
@@ -7,15 +7,15 @@ import { Card } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { AdminConfirmDialog as ConfirmDialog, AdminSearchInput } from "@/components/AdminShared"
 import { DragHandle, useDragOrder } from "@/components/DragOrder"
-import { api, byName, groupsOf, badIfaceName, changes, currentIface, GIB, ifaceChoice, ifaceSpec, inGroup, provisioningSite, trafficCorrection, type IfaceChoice, type Node } from "@/lib/api"
+import { api, byName, keepOrder, groupsOf, badIfaceName, currentIface, ifaceChoice, ifaceSpec, inGroup, provisioningSite, type IfaceChoice, type Node } from "@/lib/api"
+import { NodeForm } from "./NodeForm"
 import { NodeComponents } from "./NodeComponents"
-import { addMonths, bytes, cycleMonths, FOREVER, money, uptime } from "@/lib/format"
-import { Segments, TRAFFIC_FIELDS, TRAFFIC_MODES, nameText, copy, Addresses, searchNodes, useGroupFilter, GroupFilter, NodePicker, Command, Field, OptionRow, GroupInput } from "./Shared"
+import { bytes, FOREVER, money, uptime } from "@/lib/format"
+import { Segments, nameText, copy, Addresses, searchNodes, useGroupFilter, GroupFilter, NodePicker, Command, Field, OptionRow, GroupInput } from "./Shared"
 import { type Settings, useSettings } from "./hooks"
 
 export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
@@ -125,365 +125,6 @@ export function CreateNode({ onClose, onSaved }: {
   )
 }
 
-export function NodeForm({ node, nodes, onClose, onSaved }: {
-  node: Node
-  nodes: Node[]
-  onClose: () => void
-  onSaved: (group?: string) => void
-}) {
-  const [form, setForm] = useState(node)
-  const [limitGib, setLimitGib] = useState(String(node.traffic_limit / GIB || ""))
-  // Text, as the limit is: a number state turns an emptied box into 0.
-  const [resetDay, setResetDay] = useState(String(node.traffic_reset_day))
-  const [saving, setSaving] = useState(false)
-  const gib = (bytes: number) => String(Number((bytes / GIB).toFixed(3)))
-  const [traffic, setTraffic] = useState(() =>
-    Object.fromEntries(TRAFFIC_FIELDS.map(([k]) => [k, gib(node[k])])) as Record<string, string>,
-  )
-  // Compared as entered rather than as bytes: rounding to GB would read as an
-  // edit and zero a node that has transferred a few MB.
-  const pristine = useRef(traffic)
-  const set = <K extends keyof Node>(k: K, v: Node[K]) => setForm((f) => ({ ...f, [k]: v }))
-  // What each address box falls back to when left empty.
-  const automatic = (v6: boolean) => (v6 ? node.ipv6_auto : node.ipv4_auto) || "无"
-
-  async function save() {
-    if (!form.name.trim()) return toast.error("请填写节点名称")
-    const resetOn = Number(resetDay)
-    if (!Number.isInteger(resetOn) || resetOn < 1 || resetOn > 31) return toast.error("每月重置日要填 1–31 之间的整数")
-    const patch = changes(node, {
-      name: form.name.trim(),
-      public: form.public,
-      remark: form.remark,
-      public_remark: (form.public_remark ?? "").trim(),
-      group: (form.group ?? "").trim(),
-      traffic_mode: form.traffic_mode,
-      traffic_limit: Math.round(Number(limitGib) * GIB),
-      traffic_reset_day: resetOn,
-      notify: !!form.notify,
-      ipv4_pin: (form.ipv4_pin ?? "").trim(),
-      ipv6_pin: (form.ipv6_pin ?? "").trim(),
-      country_pin: (form.country_pin ?? "").trim().toUpperCase(),
-    })
-    const correction = trafficCorrection(pristine.current, traffic)
-    if ([patch.traffic_limit, ...Object.values(correction)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
-      return toast.error("流量必须是有效的非负数，且不能超出精确计数范围")
-    }
-    setSaving(true)
-    try {
-      // The correction belongs to the new reset period, so its day is saved
-      // first.
-      if (Object.keys(patch).length) {
-        await api(`/nodes/${node.id}`, { method: "PUT", body: JSON.stringify(patch) })
-      }
-      if (Object.keys(correction).length) {
-        await api(`/nodes/${node.id}/traffic`, {
-          method: "PUT",
-          body: JSON.stringify(correction),
-        })
-      }
-      toast.success("节点设置已保存")
-      onClose()
-      onSaved(patch.group)
-    } catch (e) {
-      toast.error((e as Error).message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{node.name}</DialogTitle>
-        </DialogHeader>
-        {/* noValidate here and in the other dialogs: save() checks every field.
-            The browser's own check would refuse a fractional GB against the
-            default step of 1, and cannot point at a field folded inside
-            流量校正, so the save button would do nothing. */}
-        <form noValidate className="contents" onSubmit={(e) => { e.preventDefault(); save() }}>
-          <div className="space-y-6">
-            <section className="space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="名称">
-                  <Input maxLength={64} value={form.name} onChange={(e) => set("name", e.target.value)} />
-                </Field>
-                <Field label="分组" hint="公开页可见，留空为未分组">
-                  <GroupInput nodes={nodes} value={form.group ?? ""} onChange={(v) => set("group", v)} />
-                </Field>
-                <Field label="公开备注">
-                  <Input
-                    value={form.public_remark ?? ""}
-                    onChange={(e) => set("public_remark", e.target.value)}
-                    placeholder="公开页可见，最多 100 字"
-                  />
-                </Field>
-                <Field label="私有备注">
-                  <Input value={form.remark ?? ""} onChange={(e) => set("remark", e.target.value)} placeholder="仅管理员可见" />
-                </Field>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <OptionRow title="公开显示" hint="关闭后只在管理后台可见" toggle>
-                  <Switch checked={form.public} onCheckedChange={(v) => set("public", v)} />
-                </OptionRow>
-                <OptionRow title="离线通知" hint="掉线超过宽限期、恢复时各推一条" toggle>
-                  <Switch checked={!!form.notify} onCheckedChange={(v) => set("notify", v)} />
-                </OptionRow>
-              </div>
-            </section>
-            <section className="space-y-3 border-t pt-5">
-              <h3 className="text-sm font-medium">流量</h3>
-              {/* On a phone the two short numbers share a row, the mode takes
-                  the next; dense packing restores the order from sm up. */}
-              <div className="grid grid-flow-row-dense grid-cols-2 gap-4 sm:grid-cols-3">
-                <Field label="每月额度 (GB)" hint="留空或 0 不限">
-                  <Input type="number" value={limitGib} onChange={(e) => setLimitGib(e.target.value)} placeholder="1024" />
-                </Field>
-                <Field label="计算方式" className="col-span-2 sm:col-span-1">
-                  <Select value={form.traffic_mode} onValueChange={(v) => set("traffic_mode", v)}>
-                    <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                    <SelectContent position="popper">
-                      {Object.entries(TRAFFIC_MODES).map(([k, v]) => (
-                        <SelectItem key={k} value={k}>{v}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </Field>
-                <Field label="每月重置日" hint="1–31，改后本月重算，总量不变">
-                  <Input type="number" min={1} max={31} value={resetDay} onChange={(e) => setResetDay(e.target.value)} />
-                </Field>
-              </div>
-              <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
-                <summary className="cursor-pointer text-sm font-medium">流量校正</summary>
-                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                  按 GB 填入需要校正的值，未修改的计数器继续正常累计。
-                </p>
-                <div className="mt-3 grid grid-cols-2 gap-4">
-                  {TRAFFIC_FIELDS.map(([key, label]) => (
-                    <Field key={key} label={`${label} (GB)`}>
-                      <Input
-                        type="number"
-                        step="0.001"
-                        value={traffic[key]}
-                        onChange={(e) => setTraffic((t) => ({ ...t, [key]: e.target.value }))}
-                      />
-                    </Field>
-                  ))}
-                </div>
-              </details>
-            </section>
-            <section className="space-y-3 border-t pt-5">
-              <h3 className="text-sm font-medium">地址与地区</h3>
-              <div className="grid grid-flow-row-dense grid-cols-[1fr_5rem] gap-4 sm:grid-cols-[1fr_1.4fr_6rem]">
-                <Field label="IPv4">
-                  <Input value={form.ipv4_pin ?? ""} onChange={(e) => set("ipv4_pin", e.target.value)} placeholder={`自动：${automatic(false)}`} />
-                </Field>
-                <Field label="IPv6" className="col-span-full sm:col-span-1">
-                  <Input value={form.ipv6_pin ?? ""} onChange={(e) => set("ipv6_pin", e.target.value)} placeholder={`自动：${automatic(true)}`} />
-                </Field>
-                <Field label="国家/地区">
-                  <Input
-                    value={form.country_pin ?? ""}
-                    maxLength={2}
-                    onChange={(e) => set("country_pin", e.target.value.toUpperCase())}
-                    placeholder={`自动：${node.country_auto || "无"}`}
-                  />
-                </Field>
-              </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                留空为自动。国家/地区填两位代码，如 CN；手填的值会一直显示，IP 变了要自己改。
-              </p>
-            </section>
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-            <Button type="submit" disabled={saving}>保存</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-export const CURRENCY_NAMES = new Intl.DisplayNames(["zh-CN"], { type: "currency" })
-
-// The name confirms a code the hub can only check the shape of. DisplayNames
-// echoes back a code outside ISO 4217 and throws on anything but three letters,
-// which the hub refuses with its own message.
-export function currencyHint(code: string) {
-  try {
-    const name = CURRENCY_NAMES.of(code)
-    return name === code ? "未知代码，照原样显示" : name
-  } catch {
-    return undefined
-  }
-}
-
-export function BillingForm({ node, onClose, onSaved }: {
-  node: Node
-  onClose: () => void
-  onSaved: () => void
-}) {
-  const [form, setForm] = useState(node)
-  // Text rather than a number: a numeric state cannot represent an empty field,
-  // so clearing it would snap back to 0 mid-entry. Empty means free.
-  const [price, setPrice] = useState(node.price > 0 ? String(node.price) : "")
-  // Whole years are entered in years, the way a five-year plan is sold.
-  const months = cycleMonths(node.billing_cycle)
-  const [unit, setUnit] = useState(months === 0 ? "once" : months % 12 ? "months" : "years")
-  const [count, setCount] = useState(String(months % 12 ? months : months / 12 || 1))
-  const [saving, setSaving] = useState(false)
-  const [renewals, setRenewals] = useState(0)
-  const set = <K extends keyof Node>(k: K, v: Node[K]) => setForm((f) => ({ ...f, [k]: v }))
-  const length = Number(count) * (unit === "years" ? 12 : 1)
-  const renewable = unit !== "once" && Number.isInteger(length) && length > 0 && !!form.expires_at
-
-  async function save() {
-    // The hub refuses a length out of range and stores a named one by name, so
-    // an unchanged length is compared in months, not in spelling.
-    const cycle = unit === "once" ? "once" : `${length}m`
-    setSaving(true)
-    try {
-      await api(`/nodes/${node.id}`, {
-        method: "PUT",
-        body: JSON.stringify(changes(node, {
-          price: Math.max(0, Number(price) || 0),
-          currency: form.currency,
-          billing_cycle: cycleMonths(cycle) === months ? node.billing_cycle : cycle,
-          expires_at: form.expires_at || null,
-        })),
-      })
-      toast.success("续费设置已保存")
-      onClose()
-      onSaved()
-    } catch (e) {
-      toast.error((e as Error).message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="sm:max-w-sm">
-        <DialogHeader>
-          <DialogTitle>{node.name}</DialogTitle>
-        </DialogHeader>
-        <form noValidate className="contents" onSubmit={(e) => { e.preventDefault(); save() }}>
-          <div className="space-y-5">
-            <div className="grid grid-cols-2 gap-4">
-              <Field label="价格" hint="留空或 0 为免费">
-                <Input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={price}
-                  onChange={(e) => setPrice(e.target.value)}
-                  placeholder="免费"
-                />
-              </Field>
-              <Field
-                label="货币"
-                hint={currencyHint(form.currency.toUpperCase())}
-                helpWidth="max-w-72"
-                help={
-                  <>
-                    <p>填三个字母的货币代码，大小写都行。</p>
-                    <p>
-                      例如：
-                      {["美元 USD", "人民币 CNY", "港币 HKD", "新台币 TWD", "欧元 EUR", "日元 JPY"].map((c, i) => (
-                        <span key={c}>{i > 0 && "、"}<span className="whitespace-nowrap">{c}</span></span>
-                      ))}
-                    </p>
-                  </>
-                }
-              >
-                {/* Uppercased by CSS: rewriting the value mid-composition would
-                    break an input method, and the hub stores it uppercased. */}
-                <Input
-                  maxLength={3}
-                  autoCapitalize="characters"
-                  spellCheck={false}
-                  className="uppercase"
-                  value={form.currency}
-                  onChange={(e) => set("currency", e.target.value)}
-                  placeholder="USD"
-                />
-              </Field>
-            </div>
-            <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
-              <Field label="付款周期">
-                {/* On a phone the two controls sit under the price and currency columns. */}
-                <div className="flex gap-4 sm:gap-2">
-                  {unit !== "once" && (
-                    <Input
-                      type="number"
-                      min="1"
-                      step="1"
-                      aria-label="周期长度"
-                      className="w-0 flex-1 sm:w-16 sm:flex-none"
-                      value={count}
-                      onChange={(e) => setCount(e.target.value)}
-                    />
-                  )}
-                  <Select value={unit} onValueChange={setUnit}>
-                    <SelectTrigger className="min-w-0 flex-1"><SelectValue /></SelectTrigger>
-                    <SelectContent position="popper">
-                      <SelectItem value="months">月</SelectItem>
-                      <SelectItem value="years">年</SelectItem>
-                      <SelectItem value="once">一次性</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </Field>
-              <Field
-                label="到期时间"
-                action={renewable && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="-my-1"
-                    title="提前续费后点这里，到期时间往后加一个付款周期，保存后生效"
-                    onClick={() => {
-                      set("expires_at", addMonths(form.expires_at!, length))
-                      setRenewals((n) => n + 1)
-                    }}
-                  >
-                    续期
-                  </Button>
-                )}
-              >
-                <div className="relative">
-                  <Input type="date" value={form.expires_at ?? ""} onChange={(e) => set("expires_at", e.target.value)} />
-                  {/* Keyed by the count so that every click replays the animation. */}
-                  {renewals > 0 && (
-                    <span
-                      key={renewals}
-                      aria-hidden
-                      className="pointer-events-none absolute -top-4 left-1/2 -translate-x-1/2 text-sm font-semibold text-primary animate-[renewed_900ms_ease-out_forwards] motion-reduce:hidden"
-                    >
-                      +1
-                    </span>
-                  )}
-                </div>
-              </Field>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
-            <Button type="submit" disabled={saving}>保存</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-// Each command runs the hub's own install.sh and is offered only on an https
-// domain entry. `args` receives that entry, which the agent is also given as
-// --server.
 export function scriptCommand(site: string, args: (site: string) => string[]) {
   site = provisioningSite(site)
   return site && `curl -fsSL ${site}/install.sh | sh -s -- ${args(site).join(" ")}`
@@ -860,6 +501,144 @@ const ATTENTION: [key: string, label: string, test: (n: Node, warnAt: number, ex
   ["private", "不公开", (n) => !n.public],
 ]
 
+type RowAction = "install" | "edit" | "billing" | "delete"
+type RowEvents = {
+  handle: (id: number) => Pick<React.ComponentProps<"button">, "onPointerDown" | "onKeyDown">
+  open: (action: RowAction, id: number) => void
+}
+type RowProps = {
+  id: number
+  name: string
+  country: string
+  countryPin: boolean
+  group: string
+  addresses: NonNullable<Node["addresses"]>
+  online: boolean
+  isPublic: boolean
+  /** How long an offline node has been silent, or "" where nothing is shown. */
+  silentFor: string
+  used: string
+  tone: string
+  limit: string
+  price: string
+  expires: string
+  rowClass: string
+  dragged: true | undefined
+  searching: boolean
+  refused: boolean
+  events: RowEvents
+}
+
+// One node's row, drawn from what it shows rather than from the node: every push
+// replaces every node, while the figures a row shows rarely change between two.
+// Redrawing all of them would cost the page 84 ms per push against 25 at 200
+// nodes in desktop Chromium, 379 against 77 with its CPU slowed fourfold. The
+// handlers in `events` are created once and read the list's state when they
+// run, so a row left as it was holds no stale ones.
+const NodeRow = memo(
+  function NodeRow(p: RowProps) {
+    return (
+      <TableRow data-id={p.id} data-dragging={p.dragged} className={p.rowClass}>
+        {/* Wraps: under the cell's default nowrap, one long name would
+            widen the table until the actions left the screen. */}
+        <TableCell className="whitespace-normal">
+          <div className="flex items-center gap-2">
+            <DragHandle
+              {...p.events.handle(p.id)}
+              name={p.name}
+              aria-disabled={p.searching}
+              title={p.searching ? "清空搜索和筛选后可拖动排序" : undefined}
+            />
+            <div className="min-w-24">
+              {/* Lines are balanced, so none ends on a character or two. */}
+              <div className="font-medium text-balance break-keep">
+                {nameText(p.name)}
+                {/* In the name's flow, a fixed gap after its last word.
+                    Beside the block it would sit at the cell's edge
+                    whenever the name or group wraps, since a wrapped
+                    block spans the whole width. The gap is a figure
+                    space, which does not break: the badge moves down
+                    with the last word rather than open a line alone. */}
+                {p.country && "\u2007"}
+                {p.country && (
+                  <Badge
+                    variant="outline"
+                    title={p.countryPin ? "手动指定" : undefined}
+                    className="align-middle font-normal text-muted-foreground"
+                  >
+                    {p.country}
+                  </Badge>
+                )}
+              </div>
+              {p.group && <div className="text-xs text-balance text-muted-foreground">{p.group}</div>}
+            </div>
+          </div>
+        </TableCell>
+        {/* Addresses live only here, never on the public page. */}
+        <TableCell>
+          <Addresses list={p.addresses} />
+        </TableCell>
+        <TableCell>
+          {/* Stacked and centred on one axis. The slot is as wide as
+              the three-character 不公开, so a lone pill sits where it
+              would above that one and every row lines up. */}
+          <div className="flex w-fit min-w-14 flex-col items-center gap-1">
+            <Badge variant={p.online ? "default" : "secondary"} className="font-normal">
+              {p.online ? "在线" : "离线"}
+            </Badge>
+            {!p.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
+            {/* Under the badge, not inside it: the column is a tenth of
+                the table and the three do not share one line. A slot of
+                the pills' width that the text spills out of evenly, so a
+                long duration does not widen the slot and move the
+                pills off the axis the other rows share. */}
+            {p.silentFor && (
+              <div className="flex w-14 justify-center">
+                <span className="tnum text-xs whitespace-nowrap text-muted-foreground">
+                  {p.silentFor}
+                </span>
+              </div>
+            )}
+          </div>
+        </TableCell>
+        {/* Counted by the node's own billing rule, as on the public
+            page. Two unbreakable halves, so a narrow table moves the
+            limit to a second line rather than splitting a figure. */}
+        <TableCell className="tnum text-sm whitespace-normal">
+          <span className={`whitespace-nowrap ${p.tone}`}>
+            {p.used}
+          </span>{" "}
+          <span className="whitespace-nowrap text-muted-foreground">
+            / {p.limit}
+          </span>
+        </TableCell>
+        <TableCell className="tnum text-sm">
+          {p.price}
+          <div className="text-xs text-muted-foreground xl:hidden">{p.expires}</div>
+        </TableCell>
+        <TableCell className="hidden text-sm xl:table-cell">{p.expires}</TableCell>
+        <TableCell className="text-right whitespace-nowrap">
+          <Button variant="ghost" size="icon" disabled={p.refused} onClick={() => p.events.open("install", p.id)} title="安装 Agent" aria-label="安装 Agent">
+            <Download />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("edit", p.id)} title="编辑节点" aria-label="编辑节点">
+            <Pencil />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("billing", p.id)} title="续费设置" aria-label="续费设置">
+            <CalendarClock />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("delete", p.id)} title="删除节点" aria-label="删除节点">
+            <Trash2 className="text-destructive" />
+          </Button>
+        </TableCell>
+      </TableRow>
+    )
+  },
+  // Every prop but the address list is a string, number or flag, or is created once.
+  (a, b) => (Object.keys(a) as (keyof RowProps)[]).every((k) =>
+    k === "addresses" ? JSON.stringify(a.addresses) === JSON.stringify(b.addresses) : a[k] === b[k]),
+)
+
 export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refresh: () => void; site: string; refusal: string }) {
   const settings = useSettings(true).s
   const warnAt = Number(settings?.notify_traffic) || 80
@@ -948,6 +727,25 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
       hintLocked()
     },
   }
+  // What the rows' handlers read when they run: the drag as of this render, and
+  // the node a button opens as the list now has it. Updated before paint, so a
+  // press on what is on screen never reads the render before it.
+  const live = useRef({ drag, searching, locked, nodes })
+  useLayoutEffect(() => { live.current = { drag, searching, locked, nodes } })
+  const [events] = useState<RowEvents>(() => {
+    const target = (id: number) => (live.current.searching ? live.current.locked : live.current.drag.handle(id))
+    const open = { install: setInstalling, edit: setEditing, billing: setBilling, delete: setDeleting }
+    return {
+      handle: (id) => ({
+        onPointerDown: (e) => target(id).onPointerDown(e),
+        onKeyDown: (e) => target(id).onKeyDown(e),
+      }),
+      open: (action, id) => {
+        const node = live.current.nodes.find((n) => n.id === id)
+        if (node) open[action](node)
+      },
+    }
+  })
   function hintLocked() {
     toast("筛选时不能拖动排序", {
       id: "drag-locked",
@@ -968,11 +766,8 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
     const before = drag.order.map((n) => n.id)
     if (!await drag.arrange(byName(drag.order).map((n) => n.id), rows)) return
     // Against the list as it is by then, which the hub requires in full: a node
-    // added since goes first, where the hub placed it.
-    const undo = () => {
-      const now = latest.current.map((n) => n.id)
-      drag.arrange([...now.filter((id) => !before.includes(id)), ...before.filter((id) => now.includes(id))], rows)
-    }
+    // added since keeps the place the hub gave it.
+    const undo = () => drag.arrange(keepOrder(before, latest.current).map((n) => n.id), rows)
     toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: undo } })
   }
 
@@ -1050,102 +845,33 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
             </TableRow>
           </TableHeader>
           <TableBody>
-            {visible.map((n) => (
-              <TableRow key={n.id} {...drag.row(n.id)}>
-                {/* Wraps: under the cell's default nowrap, one long name would
-                    widen the table until the actions left the screen. */}
-                <TableCell className="whitespace-normal">
-                  <div className="flex items-center gap-2">
-                    <DragHandle
-                      {...(searching ? locked : drag.handle(n.id))}
-                      name={n.name}
-                      aria-disabled={searching}
-                      title={searching ? "清空搜索和筛选后可拖动排序" : undefined}
-                    />
-                    <div className="min-w-24">
-                      {/* Lines are balanced, so none ends on a character or two. */}
-                      <div className="font-medium text-balance break-keep">
-                        {nameText(n.name)}
-                        {/* In the name's flow, a fixed gap after its last word.
-                            Beside the block it would sit at the cell's edge
-                            whenever the name or group wraps, since a wrapped
-                            block spans the whole width. The gap is a figure
-                            space, which does not break: the badge moves down
-                            with the last word rather than open a line alone. */}
-                        {n.country && "\u2007"}
-                        {n.country && (
-                          <Badge
-                            variant="outline"
-                            title={n.country_pin ? "手动指定" : undefined}
-                            className="align-middle font-normal text-muted-foreground"
-                          >
-                            {n.country}
-                          </Badge>
-                        )}
-                      </div>
-                      {n.group && <div className="text-xs text-balance text-muted-foreground">{n.group}</div>}
-                    </div>
-                  </div>
-                </TableCell>
-                {/* Addresses live only here, never on the public page. */}
-                <TableCell>
-                  <Addresses list={n.addresses ?? []} />
-                </TableCell>
-                <TableCell>
-                  {/* Stacked and centred on one axis. The slot is as wide as
-                      the three-character 不公开, so a lone pill sits where it
-                      would above that one and every row lines up. */}
-                  <div className="flex w-fit min-w-14 flex-col items-center gap-1">
-                    <Badge variant={n.online ? "default" : "secondary"} className="font-normal">
-                      {n.online ? "在线" : "离线"}
-                    </Badge>
-                    {!n.public && <Badge variant="outline" className="font-normal">不公开</Badge>}
-                    {/* Under the badge, not inside it: the column is a tenth of
-                        the table and the three do not share one line. A slot of
-                        the pills' width that the text spills out of evenly, so a
-                        long duration does not widen the slot and move the
-                        pills off the axis the other rows share. */}
-                    {!n.online && n.last_seen_ago !== null && n.last_seen_ago >= 60 && (
-                      <div className="flex w-14 justify-center">
-                        <span className="tnum text-xs whitespace-nowrap text-muted-foreground">
-                          {uptime(n.last_seen_ago)}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                </TableCell>
-                {/* Counted by the node's own billing rule, as on the public
-                    page. Two unbreakable halves, so a narrow table moves the
-                    limit to a second line rather than splitting a figure. */}
-                <TableCell className="tnum text-sm whitespace-normal">
-                  <span className={`whitespace-nowrap ${trafficTone(n, warnAt)}`}>
-                    {bytes(n.month_used)}
-                  </span>{" "}
-                  <span className="whitespace-nowrap text-muted-foreground">
-                    / {n.traffic_limit > 0 ? bytes(n.traffic_limit) : FOREVER}
-                  </span>
-                </TableCell>
-                <TableCell className="tnum text-sm">
-                  {n.price > 0 ? money(n.price, n.currency) : "免费"}
-                  <div className="text-xs text-muted-foreground xl:hidden">{n.expires_at || FOREVER}</div>
-                </TableCell>
-                <TableCell className="hidden text-sm xl:table-cell">{n.expires_at || FOREVER}</TableCell>
-                <TableCell className="text-right whitespace-nowrap">
-                  <Button variant="ghost" size="icon" disabled={!!refusal} onClick={() => setInstalling(n)} title="安装 Agent" aria-label="安装 Agent">
-                    <Download />
-                  </Button>
-                  <Button variant="ghost" size="icon" onClick={() => setEditing(n)} title="编辑节点" aria-label="编辑节点">
-                    <Pencil />
-                  </Button>
-                  <Button variant="ghost" size="icon" onClick={() => setBilling(n)} title="续费设置" aria-label="续费设置">
-                    <CalendarClock />
-                  </Button>
-                  <Button variant="ghost" size="icon" onClick={() => setDeleting(n)} title="删除节点" aria-label="删除节点">
-                    <Trash2 className="text-destructive" />
-                  </Button>
-                </TableCell>
-              </TableRow>
-            ))}
+            {visible.map((n) => {
+              const row = drag.row(n.id)
+              return (
+                <NodeRow
+                  key={n.id}
+                  id={n.id}
+                  name={n.name}
+                  country={n.country}
+                  countryPin={!!n.country_pin}
+                  group={n.group ?? ""}
+                  addresses={n.addresses ?? []}
+                  online={n.online}
+                  isPublic={n.public}
+                  silentFor={!n.online && n.last_seen_ago !== null && n.last_seen_ago >= 60 ? uptime(n.last_seen_ago) : ""}
+                  used={bytes(n.month_used, undefined, n.traffic_base)}
+                  tone={trafficTone(n, warnAt)}
+                  limit={n.traffic_limit > 0 ? bytes(n.traffic_limit, undefined, n.traffic_base) : FOREVER}
+                  price={n.price > 0 ? money(n.price, n.currency) : "免费"}
+                  expires={n.expires_at || FOREVER}
+                  rowClass={row.className}
+                  dragged={row["data-dragging"]}
+                  searching={searching}
+                  refused={!!refusal}
+                  events={events}
+                />
+              )
+            })}
           </TableBody>
         </Table>
         {/* Below the table rather than a row spanning it: below xl the span
@@ -1182,7 +908,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
       )}
       {grouping && <GroupDialog nodes={drag.order} onClose={() => setGrouping(false)} onSaved={followGroup} />}
       {billing && (
-        <BillingForm node={billing} onClose={() => setBilling(null)} onSaved={refresh} />
+        <NodeForm node={billing} nodes={nodes} initialTab="billing" onClose={() => setBilling(null)} onSaved={refresh} />
       )}
       {registering && <RegisterDialog site={site} reg={reg} onClose={() => { setRegistering(false); refresh() }} />}
 

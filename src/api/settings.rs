@@ -4,6 +4,7 @@ use super::*;
 /// set the GitHub secret but never read it back.
 pub(super) const READABLE_SETTINGS: &[&str] = &[
     "site_name",
+    "timezone",
     "public_page",
     "github_client_id",
     "github_allowed_users",
@@ -79,6 +80,11 @@ pub async fn settings(
         // both stored names.
         out.insert("register_key".into(), json!(app.db.get("register_key").unwrap_or_default()));
         out.insert("register_left".into(), json!(register_left(&app)));
+        out.insert("timezone_system".into(), json!(Zone::system_name()));
+        out.insert("timezone_offset".into(), json!(app.db.hub_zone().offset(Utc::now()).local_minus_utc()));
+        out.insert("timezones".into(), json!(Zone::names()));
+        let unresolved: Vec<_> = unresolved_zones(&app).into_iter().map(|(zone, _)| zone).collect();
+        out.insert("timezones_unresolved".into(), json!(unresolved));
         crate::notify::settings(&app, &mut out);
         Json(Value::Object(out))
     })
@@ -125,6 +131,9 @@ pub(super) fn setting_error(app: &App, key: &str, value: &Value) -> Option<Strin
         "admin_password" => None,
         "origin_cdn_only" if !matches!(value, "" | "on" | "off") => {
             Some("源站只允许 CDN 访问：取值是 on 或 off".into())
+        }
+        "timezone" if Zone::parse(value).is_none() && app.db.get("timezone").as_deref() != Some(value) => {
+            Some(zone_refusal("请输入 IANA 时区名，如 Asia/Shanghai；留空跟随系统").into())
         }
         k if k.starts_with("notify_") => crate::notify::setting_error(k, value),
         k if READABLE_SETTINGS.contains(&k) || k == "github_client_secret" => None,

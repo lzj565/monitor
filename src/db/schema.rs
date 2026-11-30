@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS node (
   traffic_limit INTEGER NOT NULL DEFAULT 0,
   traffic_mode  TEXT    NOT NULL DEFAULT 'sum',
   traffic_reset_day INTEGER NOT NULL DEFAULT 1,
+  traffic_reset_time INTEGER NOT NULL DEFAULT 0,
+  billing_timezone TEXT NOT NULL DEFAULT '',
+  traffic_base INTEGER NOT NULL DEFAULT 1024,
   hostname TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '',
   kernel   TEXT NOT NULL DEFAULT '', arch TEXT NOT NULL DEFAULT '',
   virt     TEXT NOT NULL DEFAULT '', cpu_name TEXT NOT NULL DEFAULT '',
@@ -286,7 +289,7 @@ CREATE TABLE IF NOT EXISTS proxy_node_traffic (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-pub(super) const SCHEMA_VERSION: i64 = 32;
+pub(super) const SCHEMA_VERSION: i64 = 33;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -693,6 +696,11 @@ pub(super) fn migrate(conn: &Connection, from: i64) -> Result<()> {
             INSERT OR IGNORE INTO setting(key,value)
             SELECT DISTINCT 'singbox_managed_node_' || node_id,'1' FROM proxies WHERE protocol='vless';",
         )?;
+    }
+    if from < 33 {
+        add_column(&tx, "node", "traffic_reset_time INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&tx, "node", "billing_timezone TEXT NOT NULL DEFAULT ''")?;
+        add_column(&tx, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;

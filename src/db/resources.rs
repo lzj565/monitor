@@ -4,10 +4,8 @@ use serde_json::Value;
 type EntryPreferences = std::collections::HashMap<i64, (Option<i64>, bool, String)>;
 
 fn stored_snell_config(draft: &Value, previous: Option<&Value>) -> Value {
-    let version = draft["snell"]["version"]
-        .as_u64()
-        .or_else(|| previous.map(crate::proxy::snell_version))
-        .unwrap_or(6);
+    let version =
+        draft["snell"]["version"].as_u64().or_else(|| previous.map(crate::proxy::snell_version)).unwrap_or(6);
     let mut config = serde_json::json!({"snell":{"version":version}});
     let psk = draft["snell"]
         .get("psk_override")
@@ -1228,8 +1226,8 @@ impl Db {
             // placed first.
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
                                expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
-                               group_name)
-             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                               group_name, traffic_reset_time, billing_timezone, traffic_base)
+             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?16,?17)",
             params![
                 n.name,
                 token,
@@ -1244,7 +1242,10 @@ impl Db {
                 n.traffic_reset_day,
                 Utc::now().timestamp(),
                 "",
-                id
+                id,
+                n.traffic_reset_time,
+                n.billing_timezone,
+                if n.traffic_base == 1000 { 1000 } else { 1024 }
             ],
         )?;
         // Created in a group, it joins that group's rows as a node moved into it
@@ -1280,7 +1281,7 @@ impl Db {
     /// connected with. A capacity absent from `metrics` keeps its stored value.
     pub fn touch_seen(&self, id: i64, ts: i64, metrics: &serde_json::Value) -> Result<()> {
         let n = |k: &str| metrics.get(k).and_then(serde_json::Value::as_i64);
-        self.conn()
+        self.batched()?
             .prepare_cached(
                 "UPDATE node SET last_seen=?2, mem_total=COALESCE(?3,mem_total),
                                  swap_total=COALESCE(?4,swap_total), disk_total=COALESCE(?5,disk_total)
@@ -1316,7 +1317,10 @@ impl Db {
                                  notify=COALESCE(?13,notify), country_pin=COALESCE(?14,country_pin),
                                  ipv4_pin=COALESCE(?15,ipv4_pin), ipv6_pin=COALESCE(?16,ipv6_pin),
                                  group_name=COALESCE(?17,group_name),
-                                 public_remark=COALESCE(?18,public_remark)
+                                 public_remark=COALESCE(?18,public_remark),
+                                 traffic_reset_time=COALESCE(?19,traffic_reset_time),
+                                 billing_timezone=COALESCE(?20,billing_timezone),
+                                 traffic_base=COALESCE(?21,traffic_base)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1338,7 +1342,10 @@ impl Db {
                     n.ipv4_pin,
                     n.ipv6_pin,
                     n.group,
-                    n.public_remark
+                    n.public_remark,
+                    n.traffic_reset_time,
+                    n.billing_timezone,
+                    n.traffic_base
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -1499,7 +1506,7 @@ impl Db {
     /// has landed, or once the node has moved to another address.
     pub fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
         let owed = self
-            .conn()
+            .current()
             .query_row(
                 "SELECT country = '' FROM node WHERE id=?1 AND country_ip=?2",
                 params![id, source],

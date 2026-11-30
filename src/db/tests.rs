@@ -2825,7 +2825,7 @@ fn v32_retires_managed_components_and_preserves_external_mieru() {
     assert_eq!(db.active_external_configs(user, 1).unwrap(), vec![(external, config)]);
     let conn = db.conn();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 32);
+    assert_eq!(version, SCHEMA_VERSION);
     let count: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE name IN ('realm_hosts','mieru_hosts')",
@@ -2841,4 +2841,94 @@ fn v32_retires_managed_components_and_preserves_external_mieru() {
     drop(conn);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn utc(s: &str) -> DateTime<Utc> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+}
+
+/// A provider in Los Angeles resetting on the 15th at 08:30:17: the period
+/// turns at that instant and no other, through daylight saving and a short
+/// month.
+#[test]
+fn a_billing_period_turns_at_the_reset_time_in_the_providers_zone() {
+    let la = Zone::parse("America/Los_Angeles").unwrap();
+    let period = |at: &str, day, time| period_start(billing_date(utc(at), time, &la), day).to_string();
+    let time = 8 * 3_600 + 30 * 60 + 17;
+    // 08:30:17 PST is 16:30:17 UTC; under PDT in July, 15:30:17.
+    assert_eq!(period("2026-01-15 16:30:16", 15, time), "2025-12-15");
+    assert_eq!(period("2026-01-15 16:30:17", 15, time), "2026-01-15");
+    assert_eq!(period("2026-07-15 15:30:16", 15, time), "2026-06-15");
+    assert_eq!(period("2026-07-15 15:30:17", 15, time), "2026-07-15");
+    // 02:30 on the day 02:00-03:00 is skipped: 03:00 PDT, 10:00 UTC.
+    assert_eq!(period("2026-03-08 09:59:59", 8, 9_000), "2026-02-08");
+    assert_eq!(period("2026-03-08 10:00:00", 8, 9_000), "2026-03-08");
+    // Day 31 in February: the 28th, at the reset time.
+    assert_eq!(period("2026-02-28 16:30:16", 31, time), "2026-01-31");
+    assert_eq!(period("2026-02-28 16:30:17", 31, time), "2026-02-28");
+    assert_eq!(next_reset(utc("2026-01-20 00:00:00"), 15, time, &la), utc("2026-02-15 16:30:17"));
+    assert_eq!(next_reset(utc("2026-12-20 00:00:00"), 15, time, &la), utc("2027-01-15 16:30:17"));
+    // Unset, the reset is midnight in the hub's zone.
+    let hub = Zone::parse("Asia/Shanghai").unwrap();
+    assert_eq!(period_start(billing_date(utc("2026-03-31 15:59:59"), 0, &hub), 1).to_string(), "2026-03-01");
+    assert_eq!(period_start(billing_date(utc("2026-03-31 16:00:00"), 0, &hub), 1).to_string(), "2026-04-01");
+}
+
+/// The month follows the node's billing zone and the day the hub's zone,
+/// both read at booking.
+#[test]
+fn a_reading_is_dated_on_the_providers_calendar_and_the_hubs() {
+    let db = db();
+    db.set("timezone", "Asia/Shanghai").unwrap();
+    let id = node(&db, 1);
+    let book = |rx, at| db.accumulate(id, "b", (rx, 0), utc(at), None).unwrap();
+    book(0, "2026-03-31 15:59:00");
+    let t = book(100, "2026-03-31 15:59:59");
+    assert_eq!((t.month_start.as_str(), t.month_rx, t.day_rx), ("2026-03-01", 100, 100));
+    let t = book(150, "2026-03-31 16:00:00");
+    assert_eq!((t.month_start.as_str(), t.month_rx, t.day_rx), ("2026-04-01", 50, 50), "Shanghai's midnight");
+
+    let patch = NodePatch {
+        traffic_reset_day: Some(15),
+        traffic_reset_time: Some(8 * 3_600),
+        billing_timezone: Some("America/Los_Angeles".into()),
+        ..Default::default()
+    };
+    assert!(db.update_nodes(&[id], &patch).unwrap());
+    // 08:00 PDT on 15 April is 15:00 UTC, 23:00 in Shanghai.
+    let t = book(200, "2026-04-15 14:59:59");
+    assert_eq!(
+        (t.month_start.as_str(), t.month_rx),
+        ("2026-03-15", 50),
+        "the changed reset day restarts the month"
+    );
+    let t = book(260, "2026-04-15 15:00:00");
+    assert_eq!((t.month_start.as_str(), t.month_rx), ("2026-04-15", 60), "the provider's reset");
+    assert_eq!(t.day_rx, 110, "still the same day in Shanghai");
+    assert_eq!(t.next_reset, utc("2026-05-15 15:00:00").timestamp());
+}
+
+#[test]
+fn v33_preserves_node_traffic_and_defaults_billing_fields() {
+    let dir = crate::TempDir::new("billing-migration");
+    let file = dir.0.join("monitor.db");
+    let file = file.to_str().unwrap();
+    let db = Db::open(file).unwrap();
+    let id = node(&db, 15);
+    db.update_node(id, &NodePatch { traffic_limit: Some(1_234), ..Default::default() }).unwrap();
+    db.set_traffic(id, &TrafficPatch { total_rx: Some(4321), ..Default::default() }).unwrap();
+    db.execute_for_test(
+        "ALTER TABLE node DROP COLUMN traffic_base;
+         ALTER TABLE node DROP COLUMN billing_timezone;
+         ALTER TABLE node DROP COLUMN traffic_reset_time;
+         PRAGMA user_version = 32;",
+    );
+    drop(db);
+
+    let db = Db::open(file).unwrap();
+    let node = db.node(id).unwrap().unwrap();
+    assert_eq!((node.traffic_base, node.traffic_reset_day, node.traffic_reset_time), (1024, 15, 0));
+    assert!(node.billing_timezone.is_empty());
+    assert_eq!(node.traffic_limit, 1_234);
+    assert_eq!(db.stored_traffic(id).total_rx, 4321);
 }

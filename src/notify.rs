@@ -16,13 +16,15 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Timelike, Utc};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::api::{answer, Admin};
+use crate::recurring::Recurring;
+use crate::zone::Zone;
 use crate::{App, Shared};
 
 /// One alert. `node` lists the node names it concerns, comma-separated, and is
@@ -183,9 +185,11 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
         "notify_webhook_url" => (!reqwest::Url::parse(value)
             .is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
         .then_some("Webhook URL 必须以 http:// 或 https:// 开头"),
-        "notify_webhook_body" => serde_json::from_str::<Value>(&render(value, &sample(), r#"s"i\te"#, true))
-            .is_err()
-            .then_some("Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里"),
+        "notify_webhook_body" => {
+            serde_json::from_str::<Value>(&render(value, &sample(), r#"s"i\te"#, Zone::System, true))
+                .is_err()
+                .then_some("Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里")
+        }
         _ => return Some(format!("没有这个设置项：{key}")),
     };
     problem.map(Into::into)
@@ -222,8 +226,8 @@ fn parse_headers(text: &str) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
 /// Substitutes the placeholders in a single pass, JSON-escaping each value when
 /// `json` is set so it is valid inside a string literal. A second pass would also
 /// substitute placeholders contained in the inserted values, such as a node name.
-fn render(template: &str, note: &Note, site: &str, json: bool) -> String {
-    let time = clock(note.time);
+fn render(template: &str, note: &Note, site: &str, zone: Zone, json: bool) -> String {
+    let time = clock(note.time, zone);
     let fields = [
         ("{{event}}", note.event),
         ("{{node}}", note.node.as_str()),
@@ -326,7 +330,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
         // name happens to contain markup.
         Channel::Telegram { token, chat, text } => client()
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
-            .json(&json!({"chat_id": chat, "text": render(text, note, &site, false)})),
+            .json(&json!({"chat_id": chat, "text": render(text, note, &site, app.db.hub_zone(), false)})),
         Channel::Webhook { url, headers, body } => {
             // `insert` into one map: `RequestBuilder::header` and `HeaderMap::extend`
             // both append, which would send a configured Content-Type alongside the
@@ -341,7 +345,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
             for (name, value) in headers {
                 map.insert(name, value);
             }
-            client().post(url).headers(map).body(render(body, note, &site, true))
+            client().post(url).headers(map).body(render(body, note, &site, app.db.hub_zone(), true))
         }
     };
     // The URL is stripped from the error: Telegram's carries the bot token and a
@@ -466,35 +470,40 @@ pub fn renewed(app: &App, items: Vec<(&str, String)>) {
     }
 }
 
-/// Once a day from 09:00 hub time, the nodes expiring within the configured
-/// window. The date is stored once sent, so a restart does not repeat it, and
-/// not while no channel is configured, so one configured later that day still
+/// Once a day from 09:00 in the hub's zone, the nodes expiring within the
+/// configured window, each counted on its own billing calendar as `expires_in`
+/// is. The date is stored once sent, so a restart does not repeat it, and not
+/// while no channel is configured, so one configured later that day still
 /// receives the digest.
-pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
+pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
+    let now = now.with_timezone(&Utc);
     let days = number(app, "notify_expiry");
-    let today = now.date_naive();
+    let hub = app.db.hub_zone();
+    let local = hub.local(now);
+    let today = local.date_naive();
     if days == 0
-        || now.hour() < 9
+        || local.hour() < 9
         || app.db.get("notify_expiry_sent") == Some(today.to_string())
         || channels(app).is_empty()
     {
         return Ok(None);
     }
-    let mut soon: Vec<(NaiveDate, String)> = app
+    let mut soon: Vec<(NaiveDate, i64, String)> = app
         .db
         .nodes()?
         .into_iter()
         .filter_map(|n| {
             let date = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
-            (0..=days).contains(&(date - today).num_days()).then_some((date, n.name))
+            let left = (date - Zone::billing(&n.billing_timezone, &hub).date(now)).num_days();
+            (0..=days).contains(&left).then_some((date, left, n.name))
         })
         .collect();
     soon.sort();
     app.db.set("notify_expiry_sent", &today.to_string())?;
     let items = soon
         .iter()
-        .map(|(date, name)| {
-            let left = match (*date - today).num_days() {
+        .map(|(date, left, name)| {
+            let left = match *left {
                 0 => "今天到期".into(),
                 d => format!("还剩 {d} 天"),
             };
@@ -532,7 +541,6 @@ pub(crate) const TRAFFIC_ALERTED: &str = "traffic_alerted";
 
 /// Sweep state that need not outlive the process, in the monotonic seconds
 /// `sweep` is given as `steady`.
-#[derive(Default)]
 pub struct Watch {
     /// Per absent node, when a sweep first found it absent. Absence is measured
     /// from here rather than from `last_seen`, which an agent reporting every few
@@ -544,27 +552,75 @@ pub struct Watch {
     /// Per node, when it last returned from an absence longer than the grace
     /// period. Absences shorter than that, such as an agent restart, do not count.
     returned: HashMap<i64, i64>,
+    /// The traffic section of a sweep, which fails apart from the rest of it.
+    steps: Recurring,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            absent: HashMap::new(),
+            returned: HashMap::new(),
+            steps: Recurring::new("recording the traffic steps announced"),
+        }
+    }
 }
 
 pub async fn watch(app: Shared) {
     let mut watch = Watch::default();
-    let mut ticker = tokio::time::interval(SWEEP);
-    // Absences are timed on the ticks rather than the wall clock. A hub started
-    // before NTP corrects a clock running hours fast, as an RTC kept in local
-    // time reads, would otherwise date them hours ahead and hold its offline
-    // alerts back by the correction as well as the grace period. Each tick is
-    // its scheduled instant, so sweeps lie whole multiples of SWEEP apart and a
-    // grace period of whole sweeps is never cut short by a rounded second.
-    let first = ticker.tick().await;
-    let mut tick = first;
+    // A sweep that cannot read the database fails every 30 s until it can.
+    let failures = Recurring::new("the notification sweep");
+    let mut pace = Pace::new();
     loop {
-        let (now, steady) = (Utc::now().timestamp(), tick.duration_since(first).as_secs() as i64);
+        let steady = pace.next().await;
+        let now = Utc::now().timestamp();
         // Synchronous database work, kept off the runtime threads like a report.
         match crate::blocking::in_place(|| sweep(&app, &mut watch, now, steady)) {
-            Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),
-            Err(e) => warn!("notification sweep failed: {e:#}"),
+            Ok(notes) => {
+                failures.succeeded();
+                notes.into_iter().for_each(|note| send(&app, note));
+            }
+            Err(e) => {
+                failures.failed(crate::db::error_code(&e), &e);
+            }
         }
-        tick = ticker.tick().await;
+    }
+}
+
+/// The sweep schedule and the clock absences are timed on, which counts
+/// `SWEEP` per sweep run rather than reading the time. A hub started before
+/// NTP corrects a clock running hours fast, as an RTC kept in local time reads,
+/// would otherwise date absences hours ahead and hold its offline alerts back
+/// by the correction as well as the grace period. A stall, as a vacuum holding
+/// the database for minutes, also keeps agents from reconnecting: timed by any
+/// clock, a node away when the stall began would pass the grace period the
+/// moment it ends and be announced offline seconds before it is back. Counted
+/// in sweeps, a stall adds one sweep, so it delays a real offline alert by its
+/// length, as a hub restart does.
+///
+/// Each sweep runs a whole `SWEEP` after the last one ended, not on a fixed
+/// grid. A held-up sweep takes its online list on release, so a node lost
+/// during the stall is first seen absent then; a sweep run sooner after it
+/// would count `SWEEP` toward the grace period for less time than that.
+struct Pace {
+    sweeps: i64,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self { sweeps: 0 }
+    }
+
+    /// Waits for the next sweep and returns its time in seconds on the sweep
+    /// clock. Sweeps lie exactly `SWEEP` apart on it, so a grace period of
+    /// whole sweeps is never cut short by a rounded second.
+    async fn next(&mut self) -> i64 {
+        if self.sweeps > 0 {
+            tokio::time::sleep(SWEEP).await;
+        }
+        let at = self.sweeps * SWEEP.as_secs() as i64;
+        self.sweeps += 1;
+        at
     }
 }
 
@@ -584,7 +640,6 @@ pub async fn watch(app: Shared) {
 /// `now` is the wall clock, against which `last_seen` and `down_since` are
 /// stamped; `steady` is monotonic seconds, on which [`Watch`] times absences.
 fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note>> {
-    let online: HashSet<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let nodes = app.db.nodes()?;
     // A deleted node's id is never issued again (`db::next_id`); this only
     // keeps the maps from growing with deleted nodes.
@@ -593,6 +648,9 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     watch.returned.retain(|id, _| ids.contains(id));
     let grace = number(app, "notify_grace") * 60;
     let armed = !channels(app).is_empty();
+    // Taken after the reads above, which a vacuum can hold for minutes: a list
+    // taken before them would announce as back a node that dropped meanwhile.
+    let online: HashSet<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let (mut down, mut up) = (Vec::new(), Vec::new());
     for node in &nodes {
         if online.contains(&node.id) {
@@ -618,7 +676,7 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
             // a time yet to come and make the outage read as none.
             let last = node.last_seen.min(now);
             app.db.set_down_since(node.id, last)?;
-            down.push((node.name.as_str(), format!("最后上报 {}", clock(last))));
+            down.push((node.name.as_str(), format!("最后上报 {}", clock(last, app.db.hub_zone()))));
         }
     }
     let mut notes: Vec<Note> = [batch("offline", "🔴", "离线", down), batch("online", "🟢", "恢复在线", up)]
@@ -634,7 +692,7 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     let stored = match app.db.lookup(TRAFFIC_ALERTED) {
         Ok(stored) => stored,
         Err(e) => {
-            warn!("reading the traffic steps announced failed: {e:#}");
+            watch.steps.failed(("read", crate::db::error_code(&e)), e.context("reading them"));
             return Ok(notes);
         }
     };
@@ -675,8 +733,8 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
         let share = used as i128 * 100 / node.traffic_limit as i128;
         let detail = format!(
             "已用 {share}%，{} / {}（{mode}），本期自 {} 起",
-            gib(used),
-            gib(node.traffic_limit),
+            gb(used, node.traffic_base),
+            gb(node.traffic_limit, node.traffic_base),
             t.month_start
         );
         metered.push((node.name.as_str(), detail));
@@ -686,10 +744,11 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     let state = serde_json::to_string(&alerted)?;
     if stored.as_ref() != Some(&state) {
         if let Err(e) = app.db.set(TRAFFIC_ALERTED, &state) {
-            warn!("saving the traffic steps announced failed: {e:#}");
+            watch.steps.failed(("save", crate::db::error_code(&e)), e.context("saving them"));
             return Ok(notes);
         }
     }
+    watch.steps.succeeded();
     notes.extend(batch("traffic", "⚠️", "流量提醒", metered));
     Ok(notes)
 }
@@ -707,15 +766,18 @@ fn site_name(app: &App) -> String {
     setting(app, "site_name").unwrap_or_else(|| "Monitor".into())
 }
 
-/// Hub-local time with its offset: a hub in a container commonly runs on UTC
-/// while its operator reads local time.
-fn clock(ts: i64) -> String {
-    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%m-%d %H:%M %:z").to_string()).unwrap_or_default()
+/// Time in the hub's zone, with its offset: a hub whose zone was never set
+/// commonly runs on UTC while its operator reads local time.
+fn clock(ts: i64, zone: Zone) -> String {
+    Utc.timestamp_opt(ts, 0)
+        .single()
+        .map(|t| zone.local(t).format("%m-%d %H:%M %:z").to_string())
+        .unwrap_or_default()
 }
 
-/// GiB, labelled GB as in the panel.
-fn gib(bytes: i64) -> String {
-    format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
+/// GB in the node's provider's count, 1024³ or 10⁹ bytes, as the panel shows it.
+fn gb(bytes: i64, base: u32) -> String {
+    format!("{:.2} GB", bytes as f64 / f64::from(base).powi(3))
 }
 
 #[cfg(test)]
@@ -723,6 +785,7 @@ mod tests {
     use super::*;
     use crate::agent_ws::Agent;
     use crate::db::{Db, Node, NodePatch, TrafficPatch};
+    use chrono::Local;
 
     fn app() -> App {
         App::for_test(Db::open(":memory:").unwrap())
@@ -754,6 +817,7 @@ mod tests {
             r#"{"t":"{{title}}","m":"{{message}}","n":"{{node}}","s":"{{site}}","x":"{{other}}"}"#,
             &sample(),
             r#"my "hub""#,
+            Zone::System,
             true,
         );
         let parsed: Value = serde_json::from_str(&body).unwrap();
@@ -765,7 +829,7 @@ mod tests {
         assert_eq!(parsed["x"], "{{other}}", "an unknown placeholder is left as written");
         // Telegram's text is not JSON: the same values arrive unescaped.
         assert_eq!(
-            render("[{{site}}] {{node}}\n{{message}}", &sample(), "hub", false),
+            render("[{{site}}] {{node}}\n{{message}}", &sample(), "hub", Zone::System, false),
             "[hub] a\"b\\c\nline\nline"
         );
 
@@ -853,6 +917,81 @@ mod tests {
         assert_eq!(notes[0].event, "offline");
     }
 
+    /// A stall, during which agents cannot reconnect, counts as one sweep toward
+    /// an absence, and the sweep after it runs a whole `SWEEP` after release,
+    /// however short the hold-up.
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_counts_as_one_sweep() {
+        let mut pace = Pace::new();
+        assert_eq!(pace.next().await, 0);
+        assert_eq!(pace.next().await, 30);
+        // The sweep at 30 is held up for 250 s, as by a vacuum holding the
+        // database; 250 s ends off the 30 s grid.
+        tokio::time::advance(Duration::from_secs(250)).await;
+        let released = tokio::time::Instant::now();
+        assert_eq!(pace.next().await, 60, "the stall is one sweep, not the time it took");
+        assert_eq!(released.elapsed(), SWEEP, "a whole sweep after release, not at once");
+        assert_eq!(pace.next().await, 90);
+        assert_eq!(released.elapsed(), 2 * SWEEP, "and SWEEP apart from then on");
+        // A hold-up shorter than a sweep still leaves a whole sweep after it.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let released = tokio::time::Instant::now();
+        assert_eq!(pace.next().await, 120);
+        assert_eq!(released.elapsed(), SWEEP, "a whole sweep after a short hold-up too");
+    }
+
+    /// A node already away when a stall begins is not announced the moment it
+    /// ends: its agent could not reconnect while the database was held.
+    #[test]
+    fn a_stall_does_not_count_toward_the_grace_period() {
+        let app = app();
+        with_channel(&app);
+        let now = 1_000_000;
+        node(&app, "a", true, now - 60);
+        let mut watch = Watch::default();
+        assert!(sweep(&app, &mut watch, now, 0).unwrap().is_empty());
+        // The sweep at 30 is held up for 250 s and the next runs SWEEP after
+        // release: the stall is one sweep on the sweep clock.
+        assert!(sweep(&app, &mut watch, now + 30, 30).unwrap().is_empty(), "the stall is not counted");
+        assert!(sweep(&app, &mut watch, now + 310, 60).unwrap().is_empty(), "the sweep after release");
+        assert!(sweep(&app, &mut watch, now + 400, 150).unwrap().is_empty(), "inside the grace period");
+        assert_eq!(
+            sweep(&app, &mut watch, now + 430, 180).unwrap().len(),
+            1,
+            "announced after the grace period"
+        );
+    }
+
+    /// A node lost during a stall, first seen absent by the sweep it held up,
+    /// is announced no sooner than a whole grace period after release.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_lost_during_a_stall_has_the_whole_grace_period_after_it() {
+        let app = app();
+        with_channel(&app);
+        let now = 1_000_000;
+        let a = node(&app, "a", true, now - 10);
+        connect(&app, a);
+        let mut watch = Watch::default();
+        let mut pace = Pace::new();
+        assert!(sweep(&app, &mut watch, now, pace.next().await).unwrap().is_empty());
+        let held = pace.next().await;
+        // Held up for 250 s; the agent gives up on the silent hub meanwhile.
+        tokio::time::advance(Duration::from_secs(250)).await;
+        app.agents.write().unwrap().clear();
+        let released = tokio::time::Instant::now();
+        assert!(sweep(&app, &mut watch, now, held).unwrap().is_empty(), "first seen absent");
+        let grace = Duration::from_secs(180);
+        while released.elapsed() <= grace {
+            let steady = pace.next().await;
+            let notes = sweep(&app, &mut watch, now, steady).unwrap();
+            if !notes.is_empty() {
+                assert_eq!(released.elapsed(), grace, "announced {:?} after release", released.elapsed());
+                return;
+            }
+        }
+        panic!("not announced once the grace period had passed");
+    }
+
     /// The wall clock jumping forward neither shortens the grace period nor the
     /// longer one a flapping node is held to.
     #[test]
@@ -888,7 +1027,7 @@ mod tests {
         let mut watch = Watch::default();
         assert!(sweep(&app, &mut watch, now, 0).unwrap().is_empty());
         let notes = sweep(&app, &mut watch, now + 180, 180).unwrap();
-        assert_eq!(notes[0].message, format!("最后上报 {}", clock(now + 180)));
+        assert_eq!(notes[0].message, format!("最后上报 {}", clock(now + 180, Zone::System)));
         connect(&app, a);
         let notes = sweep(&app, &mut watch, now + 2 * 3_600, 7_200).unwrap();
         assert!(notes[0].message.starts_with("离线 1 小时"), "{}", notes[0].message);
@@ -1042,6 +1181,12 @@ mod tests {
         app.agents.write().unwrap().remove(&new);
         assert!(at(t + 630).is_empty());
         assert_eq!(at(t + 810), ["offline"], "the ordinary grace period");
+    }
+
+    #[test]
+    fn traffic_is_written_in_the_providers_gb() {
+        assert_eq!(gb(3 << 30, 1024), "3.00 GB");
+        assert_eq!(gb(1_500_000_000, 1000), "1.50 GB");
     }
 
     #[test]

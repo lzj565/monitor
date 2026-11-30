@@ -9,13 +9,18 @@ import { Switch } from "@/components/ui/switch"
 import { api, type Node } from "@/lib/api"
 import { NodePicker, Field, SwitchRow } from "./Shared"
 
-import { useSettings, siteIcons } from "./hooks"
+import { ZoneInput } from "@/components/suggest"
+import { browserOffset, utcOffset } from "@/lib/format"
+import { useSettings, siteIcons, unresolvedOf, zonesOf } from "./hooks"
 
 // `onSaved` refreshes what the header shows, the site name among it.
 export function SettingsTab({ onSaved }: { onSaved: () => void }) {
   const { s, set, save } = useSettings()
   const iconPicker = useRef<HTMLInputElement>(null)
   if (!s) return null
+  const hubOffset = Number(s.timezone_offset ?? 0)
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const offZone = hubOffset !== browserOffset()
   const cdnOnly = s.origin_cdn_only === "on"
   // Applied on its own, as soon as a file is picked: a picked file is already a
   // decision, and the form's save button below is easy to miss for it.
@@ -96,6 +101,34 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             </div>
           </Field>
           <Field
+            label="时区"
+            hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}
+          >
+            <ZoneInput
+              zones={zonesOf(s)}
+              empty={`跟随系统（${String(s.timezone_system || "名称未知")}）`}
+              value={String(s.timezone ?? "")}
+              onChange={(v) => set("timezone", v)}
+            />
+            {unresolvedOf(s).includes(String(s.timezone ?? "")) && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">
+                {String(s.timezone)} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复
+              </p>
+            )}
+            {offZone && (
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
+                <span>
+                  hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browserOffset())}
+                </span>
+                {here && s.timezone !== here && (
+                  <Button size="xs" variant="outline" onClick={() => set("timezone", here)}>
+                    改用 {here}
+                  </Button>
+                )}
+              </p>
+            )}
+          </Field>
+          <Field
             label="GitHub 代理"
             hint="留空直连，只在 hub 拉不到 GitHub Release 时填"
             helpWidth="max-w-58 min-[376px]:max-w-86"
@@ -150,6 +183,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
                 site_name: String(s.site_name ?? ""),
                 // `||` rather than `??`: an emptied box saves the default, ""
                 // being the one value this key's write path refuses.
+                timezone: String(s.timezone ?? "").trim(),
                 retention_days: String(s.retention_days || "30"),
                 github_proxy: String(s.github_proxy ?? ""),
                 origin_cdn_only: s.origin_cdn_only === "on" ? "on" : "off",
@@ -172,10 +206,10 @@ export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
 // One offline alert, filled in the way the hub fills a template: in a single pass,
 // JSON-escaped for the webhook body. Previews only; nothing here is sent.
 export const SAMPLE_NOTE: Record<string, string> = {
-  event: "offline",
-  node: "香港 · 甲商家",
   title: "🔴 香港 · 甲商家 离线",
   message: "最后上报 09-15 20:13 +08:00",
+  node: "香港 · 甲商家",
+  event: "offline",
   time: "09-15 20:16 +08:00",
 }
 
@@ -183,9 +217,11 @@ export const PLACEHOLDERS = "{{title}} {{message}} {{node}} {{event}} {{site}} {
 
 export function TemplatePreview({ template, site, json = false }: { template: string; site: string; json?: boolean }) {
   if (!template.trim()) return <p className="text-xs text-muted-foreground">留空保存即恢复默认模板</p>
-  const values = { ...SAMPLE_NOTE, site }
-  let out = template.replace(/\{\{(event|node|title|message|site|time)\}\}/g, (_, key: keyof typeof values) =>
-    json ? JSON.stringify(values[key]).slice(1, -1) : values[key],
+  const values: Record<string, string> = { ...SAMPLE_NOTE, site }
+  // Scanned as the hub scans: from each `{{`, a known placeholder or the two
+  // braces alone, so `{{{title}}` and an unknown `{{other}}` stay as written.
+  let out = template.replace(/\{\{(?:(\w+)\}\})?/g, (whole, key?: string) =>
+    !key || !Object.hasOwn(values, key) ? whole : json ? JSON.stringify(values[key]).slice(1, -1) : values[key],
   )
   if (json) {
     try {

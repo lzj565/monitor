@@ -322,6 +322,12 @@ pub struct Node {
     #[serde(default = "one")]
     pub traffic_reset_day: u32,
     #[serde(default)]
+    pub traffic_reset_time: u32,
+    #[serde(default)]
+    pub billing_timezone: String,
+    #[serde(default = "binary")]
+    pub traffic_base: u32,
+    #[serde(default)]
     pub hostname: String,
     #[serde(default)]
     pub os: String,
@@ -409,6 +415,9 @@ pub struct NodePatch {
     pub traffic_limit: Option<i64>,
     pub traffic_mode: Option<String>,
     pub traffic_reset_day: Option<u32>,
+    pub traffic_reset_time: Option<u32>,
+    pub billing_timezone: Option<String>,
+    pub traffic_base: Option<u32>,
     pub notify: Option<bool>,
     pub country_pin: Option<String>,
     pub ipv4_pin: Option<String>,
@@ -444,6 +453,7 @@ pub(super) fn one() -> u32 {
 
 #[derive(Serialize, Debug, Clone, Default, PartialEq)]
 pub struct Traffic {
+    pub next_reset: i64,
     pub total_rx: i64,
     pub total_tx: i64,
     pub month_rx: i64,
@@ -533,4 +543,8 @@ pub fn normalize_user_uuid(value: &str) -> Option<String> {
         return None;
     }
     Some(value.to_ascii_lowercase())
+}
+
+fn binary() -> u32 {
+    1024
 }

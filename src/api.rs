@@ -343,3 +343,48 @@ pub async fn same_origin_writes(request: Request, next: Next) -> Response {
 
 mod external;
 pub(super) use external::*;
+
+use crate::zone::Zone;
+
+fn base_error(base: Option<u32>) -> Option<&'static str> {
+    base.filter(|b| ![1000, 1024].contains(b)).map(|_| "流量计量只能是 1000 或 1024")
+}
+
+fn reset_error(time: Option<u32>, zone: Option<&mut String>) -> Option<&'static str> {
+    if time.is_some_and(|t| t >= 86_400) {
+        return Some("重置时刻要在 00:00:00 到 23:59:59 之间");
+    }
+    if let Some(name) = zone {
+        *name = name.trim().to_owned();
+        if Zone::parse(name).is_none() {
+            return Some(zone_refusal("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"));
+        }
+    }
+    None
+}
+
+pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<_> = app
+        .db
+        .get("timezone")
+        .filter(|name| Zone::parse(name).is_none())
+        .map(|name| (name, None))
+        .into_iter()
+        .collect();
+    for node in app.db.nodes().unwrap_or_default() {
+        if Zone::parse(&node.billing_timezone).is_none() {
+            out.push((node.billing_timezone, Some(node.name)));
+        }
+    }
+    out
+}
+
+fn zone_refusal(otherwise: &'static str) -> &'static str {
+    if Zone::missing_database() {
+        "这台机器没有时区数据，先装 tzdata 再设时区"
+    } else {
+        otherwise
+    }
+}
+
+pub(crate) use live::accepts;

@@ -48,11 +48,17 @@ export type Node = {
   currency: string
   billing_cycle: string
   expires_at: string | null
-  /** Days left on the hub's calendar; negative once past. */
+  /** Days left on the node's billing calendar; negative once past. */
   expires_in: number | null
   traffic_limit: number
+  /** How the provider counts a GB, 1000 or 1024: the allowance is entered and this node's traffic shown in it. */
+  traffic_base: number
   traffic_mode: string
   traffic_reset_day: number
+  /** Panel only. Seconds from midnight on the reset day, in `billing_timezone`. */
+  traffic_reset_time?: number
+  /** Panel only. The provider's IANA zone, which the reset and the expiry date follow; empty follows the hub's. */
+  billing_timezone?: string
   total_rx: number
   total_tx: number
   month_rx: number
@@ -112,6 +118,29 @@ export function byName<T extends Pick<Node, "id" | "name" | "group">>(nodes: T[]
   const compare = (a = "", b = "") => han(a) - han(b) || collator.compare(a, b) || Number(a > b) - Number(a < b)
   return [...nodes].sort((a, b) =>
     Number(!a.group) - Number(!b.group) || compare(a.group, b.group) || compare(a.name, b.name) || a.id - b.id)
+}
+
+/**
+ * The items in the order of `ids`, those no longer listed skipped. One the hub
+ * has listed since keeps the place the hub gave it: first when the hub lists it
+ * ahead of every ordered item, last when after every one, and otherwise right
+ * after the ordered item it follows there. A new node then lands first, a new
+ * probe last, and a node created in a group behind that group's last member, as
+ * the hub places each, rather than wherever the next saved order would carry it.
+ */
+export function keepOrder<T extends { id: number | string }>(ids: (number | string)[], items: T[]): T[] {
+  const byId = new Map<number | string, T>(items.map((item) => [item.id, item]))
+  const order = ids.flatMap((id) => byId.get(id) ?? [])
+  const ordered = new Set(ids)
+  const first = items.findIndex((item) => ordered.has(item.id))
+  const last = items.findLastIndex((item) => ordered.has(item.id))
+  if (first < 0) return items
+  let previous = items[first]
+  for (const item of items.slice(first + 1, last)) {
+    if (!ordered.has(item.id)) order.splice(order.indexOf(previous) + 1, 0, item)
+    previous = item
+  }
+  return [...items.slice(0, first), ...order, ...items.slice(last + 1)]
 }
 
 /** A group filter as its dropdown holds it: "all", "none" for the ungrouped, or "=" and a group's name. */
@@ -238,9 +267,12 @@ export function configOverrides(
 
 export const GIB = 1024 ** 3
 
+/** Bytes in one of the node's GB: 10⁹ for a provider counting in thousands, else 1024³. */
+export const gbOf = (base: number) => (base === 1000 ? 1000 : 1024) ** 3
+
 /**
- * The traffic fields as a `TrafficPatch`: GB entered by hand, bytes on the wire,
- * and only the counters actually given a value.
+ * The traffic fields as a `TrafficPatch`: GB of `gb` bytes entered by hand, bytes
+ * on the wire, and only the counters actually given a value.
  *
  * An emptied field means the counter is left unchanged rather than set to zero.
  * The patch is entirely `Option` and `set_traffic` COALESCEs, so omitting the key
@@ -251,11 +283,12 @@ export const GIB = 1024 ** 3
 export function trafficCorrection(
   pristine: Record<string, string>,
   typed: Record<string, string>,
+  gb: number,
 ): Record<string, number> {
   return Object.fromEntries(
     Object.entries(changes(pristine, typed))
       .filter(([, value]) => String(value).trim() !== "")
-      .map(([key, value]) => [key, Math.round(Number(value) * GIB)]),
+      .map(([key, value]) => [key, Math.round(Number(value) * gb)]),
   )
 }
 

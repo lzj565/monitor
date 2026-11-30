@@ -1,4 +1,5 @@
 use super::*;
+use chrono::TimeZone;
 
 impl Db {
     // ---- traffic ----
@@ -11,16 +12,18 @@ impl Db {
     /// offline since before a boundary still holds the previous period's bytes on
     /// disk. This is the only reader, so the rule lives in one place.
     pub fn all_traffic(&self) -> HashMap<i64, Traffic> {
+        let hub = self.hub_zone();
         let conn = self.conn();
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT t.node_id, t.total_rx, t.total_tx, t.month_rx, t.month_tx, t.month_start,
-                    t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day
+                    t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.traffic_reset_time,
+                    n.billing_timezone
                  FROM traffic t JOIN node n ON n.id = t.node_id",
         ) else {
             return HashMap::new();
         };
-        let today = Local::now().date_naive();
-        let day = today.to_string();
+        let now = Utc::now();
+        let day = hub.date(now).to_string();
         let rows = stmt.query_map([], |r| {
             // Zero rather than absent: a theme drawing a meter requires a
             // number.
@@ -31,7 +34,8 @@ impl Db {
                     (0, 0)
                 }
             };
-            let period = period_start(today, r.get(9)?).to_string();
+            let billing = Zone::billing(&r.get::<_, String>(11)?, &hub);
+            let period = period_start(billing_date(now, r.get(10)?, &billing), r.get(9)?).to_string();
             let (month_rx, month_tx) = current(r.get(5)?, &period, r.get(3)?, r.get(4)?);
             let (day_rx, day_tx) = current(r.get(8)?, &day, r.get(6)?, r.get(7)?);
             Ok((
@@ -44,6 +48,7 @@ impl Db {
                     month_start: period,
                     day_rx,
                     day_tx,
+                    next_reset: 0,
                 },
             ))
         });
@@ -68,6 +73,7 @@ impl Db {
                         month_start: r.get(4)?,
                         day_rx: r.get(5)?,
                         day_tx: r.get(6)?,
+                        next_reset: 0,
                     })
                 },
             )
@@ -93,10 +99,11 @@ impl Db {
         node_id: i64,
         boot_id: &str,
         (rx, tx): (i64, i64),
-        at: DateTime<Local>,
+        at: DateTime<impl TimeZone>,
         booted: Option<i64>,
     ) -> Result<Traffic> {
-        let conn = self.conn();
+        let at = at.with_timezone(&Utc);
+        let conn = self.batched()?;
         let (
             prev_boot,
             last_rx,
@@ -111,10 +118,15 @@ impl Db {
             day_start,
             reset_day,
             last_seen,
+            reset_time,
+            billing,
+            hub,
         ) = conn
             .prepare_cached(
                 "SELECT t.boot_id, t.last_rx, t.last_tx, t.total_rx, t.total_tx, t.month_rx, t.month_tx,
-                    t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen
+                    t.month_start, t.day_rx, t.day_tx, t.day_start, n.traffic_reset_day, n.last_seen,
+                    n.traffic_reset_time, n.billing_timezone,
+                    (SELECT value FROM setting WHERE key='timezone')
                  FROM traffic t JOIN node n ON n.id = t.node_id WHERE t.node_id=?1",
             )?
             .query_row([node_id], |r| {
@@ -132,8 +144,13 @@ impl Db {
                     r.get::<_, String>(10)?,
                     r.get::<_, u32>(11)?,
                     r.get::<_, i64>(12)?,
+                    r.get::<_, u32>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
                 ))
             })?;
+        let hub = Zone::hub(hub.as_deref());
+        let billing = Zone::billing(&billing, &hub);
 
         // Only bytes this hub observed a counter climb through are booked.
         // Without a baseline under this exact boot there is nothing to subtract
@@ -192,9 +209,8 @@ impl Db {
         day_rx = day_rx.saturating_add(d_rx);
         day_tx = day_tx.saturating_add(d_tx);
 
-        // Both boundaries are calendar dates -- the day a provider resets an
-        // allowance, the day a person means by "today" -- so both follow the
-        // hub's local timezone rather than UTC.
+        // Both boundaries are calendar dates, each on its own calendar: the
+        // month on the provider's (`billing_date`), "today" on the hub's.
         //
         // Never dated before a period the row already carries. The panel stamps
         // the current period with a correction, which a reading held back from
@@ -203,21 +219,26 @@ impl Db {
         // still takes effect. A stamp later than today came from a clock since
         // stepped back and is not honoured: it would hold both counters in that
         // period, which the read side answers as zero, until the date caught up.
-        let (date, today) = (at.date_naive(), Local::now().date_naive());
-        let dated = |stored: &str| {
+        let now = Utc::now();
+        let dated = |stored: &str, date: NaiveDate, today: NaiveDate| {
             stored
                 .parse::<NaiveDate>()
                 .ok()
                 .filter(|stamp| *stamp <= today)
                 .map_or(date, |stamp| stamp.max(date))
         };
-        let period = period_start(dated(&month_start), reset_day).to_string();
+        let billed = dated(
+            &month_start,
+            billing_date(at, reset_time, &billing),
+            billing_date(now, reset_time, &billing),
+        );
+        let period = period_start(billed, reset_day).to_string();
         if month_start != period {
             // A new billing period restarts the month counter but not the total.
             month_rx = d_rx;
             month_tx = d_tx;
         }
-        let day = dated(&day_start).to_string();
+        let day = dated(&day_start, hub.date(at), hub.date(now)).to_string();
         if day_start != day {
             day_rx = d_rx;
             day_tx = d_tx;
@@ -231,7 +252,16 @@ impl Db {
         .execute(params![
             node_id, boot_id, rx, tx, total_rx, total_tx, month_rx, month_tx, period, day_rx, day_tx, day
         ])?;
-        Ok(Traffic { total_rx, total_tx, month_rx, month_tx, month_start: period, day_rx, day_tx })
+        Ok(Traffic {
+            total_rx,
+            total_tx,
+            month_rx,
+            month_tx,
+            month_start: period,
+            day_rx,
+            day_tx,
+            next_reset: next_reset(at, reset_day, reset_time, &billing).timestamp(),
+        })
     }
 
     /// Allows the panel to correct a total, for example after moving a node to
@@ -244,14 +274,20 @@ impl Db {
     ///
     /// False when no node has this id.
     pub fn set_traffic(&self, node_id: i64, p: &TrafficPatch) -> Result<bool> {
+        let hub = self.hub_zone();
         let conn = self.conn();
-        let Some(reset_day): Option<u32> = conn
-            .query_row("SELECT traffic_reset_day FROM node WHERE id=?1", [node_id], |r| r.get(0))
+        let Some((reset_day, reset_time, billing)): Option<(u32, u32, String)> = conn
+            .query_row(
+                "SELECT traffic_reset_day, traffic_reset_time, billing_timezone FROM node WHERE id=?1",
+                [node_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?
         else {
             return Ok(false);
         };
-        let period = period_start(Local::now().date_naive(), reset_day).to_string();
+        let billing = Zone::billing(&billing, &hub);
+        let period = period_start(billing_date(Utc::now(), reset_time, &billing), reset_day).to_string();
         conn.execute(
             "UPDATE traffic SET total_rx=COALESCE(?2,total_rx), total_tx=COALESCE(?3,total_tx),
                  month_rx=COALESCE(?4,CASE WHEN month_start=?6 THEN month_rx ELSE 0 END),
@@ -267,7 +303,7 @@ impl Db {
     pub fn insert_metric(&self, node_id: i64, ts: i64, m: &serde_json::Value) -> Result<()> {
         let f = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let n = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        self.conn()
+        self.batched()?
             .prepare_cached(
                 "INSERT OR REPLACE INTO metric
                (node_id, ts, cpu, mem_used, swap_used, disk_used, net_rx, net_tx, tcp, udp, procs,

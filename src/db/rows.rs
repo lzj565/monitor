@@ -1,4 +1,5 @@
 use super::*;
+use chrono::NaiveTime;
 
 /// Restricts the database to its owner.
 ///
@@ -223,48 +224,63 @@ pub(super) fn row_to_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     })
 }
 
+pub(super) const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
+     public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
+     cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
+     group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token";
+
 pub(super) fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
-    let s = |i: &str| r.get::<_, String>(i).unwrap_or_default();
-    let n = |i: &str| r.get::<_, i64>(i).unwrap_or(0);
-    Node {
-        id: n("id"),
-        name: s("name"),
-        public: r.get::<_, bool>("public").unwrap_or(true),
-        sort: n("sort"),
-        price: r.get::<_, f64>("price").unwrap_or(0.0),
-        currency: s("currency"),
-        billing_cycle: s("billing_cycle"),
-        expires_at: r.get::<_, Option<String>>("expires_at").unwrap_or(None),
-        remark: s("remark"),
-        public_remark: s("public_remark"),
-        traffic_limit: n("traffic_limit"),
-        traffic_mode: s("traffic_mode"),
-        traffic_reset_day: n("traffic_reset_day") as u32,
-        hostname: s("hostname"),
-        os: s("os"),
-        kernel: s("kernel"),
-        arch: s("arch"),
-        virt: s("virt"),
-        cpu_name: s("cpu_name"),
-        cpu_cores: n("cpu_cores"),
-        mem_total: n("mem_total"),
-        swap_total: n("swap_total"),
-        disk_total: n("disk_total"),
-        agent_version: s("agent_version"),
-        ip: s("ip"),
-        ip_other: s("ip_other"),
-        ipv4: s("ipv4"),
-        ipv6: s("ipv6"),
-        country: s("country"),
-        country_pin: s("country_pin"),
-        group: s("group_name"),
-        ipv4_pin: s("ipv4_pin"),
-        ipv6_pin: s("ipv6_pin"),
-        last_seen: n("last_seen"),
-        notify: n("notify") != 0,
-        down_since: n("down_since"),
-        token: s("token"),
-    }
+    // A struct expression evaluates its fields in the order written, which is
+    // the order of NODE_COLUMNS.
+    let next = std::cell::Cell::new(0);
+    let col = || next.replace(next.get() + 1);
+    let s = || r.get::<_, String>(col()).unwrap_or_default();
+    let n = || r.get::<_, i64>(col()).unwrap_or(0);
+    let node = Node {
+        id: n(),
+        name: s(),
+        public: r.get::<_, bool>(col()).unwrap_or(true),
+        sort: n(),
+        price: r.get::<_, f64>(col()).unwrap_or(0.0),
+        currency: s(),
+        billing_cycle: s(),
+        expires_at: r.get::<_, Option<String>>(col()).unwrap_or(None),
+        remark: s(),
+        public_remark: s(),
+        traffic_limit: n(),
+        // 1024 for anything but 1000, so no stored value divides by another.
+        traffic_base: if n() == 1000 { 1000 } else { 1024 },
+        traffic_mode: s(),
+        traffic_reset_day: n() as u32,
+        traffic_reset_time: n() as u32,
+        billing_timezone: s(),
+        hostname: s(),
+        os: s(),
+        kernel: s(),
+        arch: s(),
+        virt: s(),
+        cpu_name: s(),
+        cpu_cores: n(),
+        mem_total: n(),
+        swap_total: n(),
+        disk_total: n(),
+        agent_version: s(),
+        ip: s(),
+        ip_other: s(),
+        ipv4: s(),
+        ipv6: s(),
+        country: s(),
+        country_pin: s(),
+        group: s(),
+        ipv4_pin: s(),
+        ipv6_pin: s(),
+        last_seen: n(),
+        notify: n() != 0,
+        down_since: n(),
+        token: s(),
+    };
+    debug_assert_eq!(next.get(), r.as_ref().column_count(), "row_to_node reads every column of NODE_COLUMNS");
+    node
 }
 
 pub(super) fn user_reset_period(now: i64, day: u32) -> Result<String> {
@@ -305,23 +321,23 @@ pub(super) fn reset_due_user_traffic(conn: &Connection, now: i64) -> Result<()> 
 /// Start of the billing period containing `today`, given a reset day of month.
 /// A reset day past the end of a short month lands on that month's last day.
 pub fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
-    let day = reset_day.clamp(1, 31);
-    let clamped = |y: i32, m: u32| {
-        let last =
-            NaiveDate::from_ymd_opt(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1)
-                .and_then(|date| date.pred_opt())
-                .expect("the next month and its predecessor are representable")
-                .day();
-        NaiveDate::from_ymd_opt(y, m, day.min(last)).expect("reset day is clamped to the month")
-    };
-    let this = clamped(today.year(), today.month());
+    let this = reset_in(today.year(), today.month(), reset_day);
     if today >= this {
         this
     } else if today.month() == 1 {
-        clamped(today.year() - 1, 12)
+        reset_in(today.year() - 1, 12, reset_day)
     } else {
-        clamped(today.year(), today.month() - 1)
+        reset_in(today.year(), today.month() - 1, reset_day)
     }
+}
+
+fn reset_in(y: i32, m: u32, reset_day: u32) -> NaiveDate {
+    let last = NaiveDate::from_ymd_opt(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1)
+        .and_then(|first| first.pred_opt())
+        .expect("the first of the next month follows a valid date")
+        .day();
+    NaiveDate::from_ymd_opt(y, m, reset_day.clamp(1, 31).min(last))
+        .expect("a day clamped to the month's last")
 }
 
 /// Opens a read-only connection to the database: [`Db`]'s reader, and the one
@@ -594,4 +610,22 @@ impl Tally {
 
 pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+}
+
+pub fn billing_date(at: DateTime<Utc>, reset_time: u32, zone: &Zone) -> NaiveDate {
+    let date = zone.date(at);
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(reset_time, 0).unwrap_or(NaiveTime::MIN);
+    if at < zone.instant(date.and_time(time)) {
+        date.pred_opt().unwrap_or(date)
+    } else {
+        date
+    }
+}
+
+pub fn next_reset(at: DateTime<Utc>, reset_day: u32, reset_time: u32, zone: &Zone) -> DateTime<Utc> {
+    let period = period_start(billing_date(at, reset_time, zone), reset_day);
+    let (y, m) =
+        if period.month() == 12 { (period.year() + 1, 1) } else { (period.year(), period.month() + 1) };
+    let time = NaiveTime::from_num_seconds_from_midnight_opt(reset_time, 0).unwrap_or(NaiveTime::MIN);
+    zone.instant(reset_in(y, m, reset_day).and_time(time))
 }

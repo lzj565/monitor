@@ -158,6 +158,8 @@ pub(super) fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         }
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
+        .or_else(|| base_error(node.traffic_base))
+        .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
         .or_else(|| pins(node))
 }

@@ -13,6 +13,8 @@ pub async fn create_node(
         let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
         if let Some(message) = name_error(&mut node.name)
             .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
+            .or_else(|| base_error(Some(node.traffic_base)))
+            .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
             .or_else(|| group_error(&mut node.group))
             .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
         {
@@ -111,8 +113,8 @@ pub async fn agent_register(
         answer(StatusCode::FORBIDDEN, "registration is closed; open a new window from the panel's node list")
     };
     let until = register_until(&app);
-    let Some(key) = app.db.get("register_key").filter(|k| !k.is_empty() && Utc::now().timestamp() < until)
-    else {
+    let open = register_seconds_left(until, Utc::now().timestamp()) > 0;
+    let Some(key) = app.db.get("register_key").filter(|k| open && !k.is_empty()) else {
         return closed();
     };
     if agent_ws::bearer(&headers) != Some(key.as_str()) {
@@ -486,7 +488,7 @@ pub async fn delete_ping_task(_: Admin, State(app): State<Shared>, Path(id): Pat
 /// the command of an open window, and one eight hours slow would show it for
 /// eight hours after the key stopped working.
 pub(super) fn register_left(app: &App) -> i64 {
-    (register_until(app) - Utc::now().timestamp()).clamp(0, REGISTER_WINDOW)
+    register_seconds_left(register_until(app), Utc::now().timestamp())
 }
 
 /// The stored deadline, 0 when none was ever set. One reading for the gate in
@@ -562,4 +564,15 @@ pub async fn save_proxy_list_order(
         Err(e) => fail(e),
     })
     .await
+}
+
+/// A small backwards clock correction preserves a window. A deadline hours
+/// ahead was set before the clock was corrected and counts as closed.
+fn register_seconds_left(until: i64, now: i64) -> i64 {
+    let left = until.saturating_sub(now);
+    if left > REGISTER_WINDOW + 300 {
+        0
+    } else {
+        left.clamp(0, REGISTER_WINDOW)
+    }
 }

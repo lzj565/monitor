@@ -4,6 +4,7 @@
 // blocks behind ingest.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use anyhow::{Context, Result};
@@ -12,6 +13,12 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::RuntimeFlavor;
 use tracing::{info, warn};
+
+use crate::{recurring::Recurring, zone::Zone};
+
+pub fn error_code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    e.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+}
 
 pub struct Db {
     /// A read-only connection to the same file, for the history charts. A week
@@ -30,6 +37,43 @@ pub struct Db {
     // `api::HISTORY_SLOTS` deep; a pool if that wait becomes visible.
     reader: Option<Mutex<Connection>>,
     conn: Mutex<Connection>,
+    lost: AtomicBool,
+    failing: Recurring,
+}
+
+/// The longest the reports' writes wait for their commit; see `Db::batched`.
+pub const BATCH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The writer, holding the reports' open batch; see [`Db::batched`].
+struct Batch<'a> {
+    conn: MutexGuard<'a, Connection>,
+    lost: &'a AtomicBool,
+}
+
+impl std::ops::Deref for Batch<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for Batch<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+/// A statement that fails on a full disk or an I/O error can take the whole
+/// batch with it, including bookings that already returned. Nothing else ends
+/// the batch while this is held, so a connection back in autocommit means it
+/// was rolled back.
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.conn.is_autocommit() {
+            self.lost.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Db {
@@ -65,14 +109,95 @@ impl Db {
             file if file.is_empty() => None,
             file => Some(Mutex::new(read_only(&file)?)),
         };
-        Ok(Self { reader, conn: Mutex::new(conn) })
+        Ok(Self {
+            reader,
+            conn: Mutex::new(conn),
+            lost: AtomicBool::new(false),
+            failing: Recurring::new("committing the reports' writes"),
+        })
     }
 
+    /// The writer, with the reports' batch committed first: a transaction of
+    /// its own cannot begin inside the batch, and what it reads or replaces -- a
+    /// restore, a vacuum, an export -- must include it.
     fn conn(&self) -> MutexGuard<'_, Connection> {
+        let conn = lock(&self.conn);
+        self.settle(&conn);
+        conn
+    }
+
+    /// The writer for what agents' reports write: the traffic booking, the
+    /// minute's history row, `last_seen` and probe results. These join one open
+    /// transaction, committed by [`Db::commit_batch`] every [`BATCH`] or by the
+    /// next use of [`Db::conn`], rather than each committing on its own.
+    ///
+    /// Every node writes three rows a minute, each a commit that appends whole
+    /// pages to the WAL: at 300 nodes reporting each second, 15 commits a second
+    /// writing 76.6 KiB/s to disk, against 5.2 KiB/s batched. A hub stopped
+    /// without warning loses the open batch, up to one [`BATCH`] of writes, on
+    /// top of the minute a held reading already risks (`agent_ws::file`); the
+    /// traffic totals stay as they were, since an uncommitted booking leaves the
+    /// baseline the next one subtracts from. A batch rolled back while the hub
+    /// runs is reported by [`Db::batch_lost`], so the held readings it booked
+    /// are booked again.
+    ///
+    /// Begun IMMEDIATE, taking the write lock at once. A deferred batch whose
+    /// first statement reads holds only that snapshot, and a write from another
+    /// process meanwhile -- `--reset-password` against a running hub -- would
+    /// fail every write in the batch until its commit.
+    fn batched(&self) -> Result<Batch<'_>> {
+        let conn = lock(&self.conn);
+        // Also true after a batch was rolled back: the next write opens a new one.
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        Ok(Batch { conn, lost: &self.lost })
+    }
+
+    /// The writer with the reports' batch left open, for reads on the reports'
+    /// own path: through [`Db::conn`] they would commit it at their own rate.
+    fn current(&self) -> MutexGuard<'_, Connection> {
         lock(&self.conn)
     }
 
+    /// Commits the reports' open batch, if any; see [`Db::batched`].
+    pub fn commit_batch(&self) {
+        self.settle(&lock(&self.conn));
+    }
+
+    /// Commits the open batch, if any. One that fails to commit is rolled back
+    /// rather than left open, where every later write would join a transaction
+    /// that cannot commit.
+    ///
+    /// A full disk fails every batch until it is cleared, and is logged as a
+    /// [`Recurring`] failure rather than once each [`BATCH`].
+    fn settle(&self, conn: &Connection) {
+        if conn.is_autocommit() {
+            return;
+        }
+        match conn.execute_batch("COMMIT") {
+            Ok(()) => {
+                self.failing.succeeded();
+            }
+            Err(e) => {
+                self.failing.failed(e.sqlite_error_code(), &e);
+                let _ = conn.execute_batch("ROLLBACK");
+                self.lost.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Whether a batch was rolled back since the last call: the bookings in it
+    /// returned, but none of them is stored.
+    pub fn batch_lost(&self) -> bool {
+        self.lost.swap(false, Ordering::SeqCst)
+    }
+
     // ---- settings ----
+
+    pub fn hub_zone(&self) -> Zone {
+        Zone::hub(self.get("timezone").as_deref())
+    }
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.lookup(key).ok().flatten()
@@ -131,7 +256,7 @@ impl Db {
 
     pub fn nodes(&self) -> Result<Vec<Node>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT * FROM node ORDER BY sort, id")?;
+        let mut stmt = conn.prepare_cached(&format!("SELECT {NODE_COLUMNS} FROM node ORDER BY sort, id"))?;
         let rows = stmt.query_map([], |r| Ok(row_to_node(r)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -139,7 +264,9 @@ impl Db {
     pub fn node(&self, id: i64) -> Result<Option<Node>> {
         Ok(self
             .conn()
-            .query_row("SELECT * FROM node WHERE id = ?1", [id], |r| Ok(row_to_node(r)))
+            .query_row(&format!("SELECT {NODE_COLUMNS} FROM node WHERE id = ?1"), [id], |r| {
+                Ok(row_to_node(r))
+            })
             .optional()?)
     }
 }
@@ -195,6 +322,9 @@ impl Db {
     fn reader(&self) -> MutexGuard<'_, Connection> {
         let Some(reader) = &self.reader else { return self.conn() };
         let reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(conn) = self.conn.try_lock() {
+            self.settle(&conn);
+        }
         if bytes_of(&format!("{}-wal", reader.path().unwrap_or_default())) > 4 << 20 {
             let conn = self.conn();
             let _ = conn.busy_timeout(std::time::Duration::ZERO);
