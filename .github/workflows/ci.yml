@@ -6,6 +6,10 @@ on:
     # Prose changes nothing a compiler or linter can check.
     paths-ignore: ["**.md", "LICENSE"]
   workflow_call:
+    inputs:
+      share-theme:
+        type: boolean
+        default: false
   pull_request:
     paths-ignore: ["**.md", "LICENSE"]
 
@@ -28,6 +32,15 @@ jobs:
       # download happens on the runner: release builds go through cross, whose
       # container does not necessarily carry curl.
       - run: ./scripts/theme.sh
+      - name: Share the verified default theme with release builders
+        if: inputs.share-theme
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-default-theme
+          path: target/theme
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
 
       - uses: actions/setup-node@v7
         with:

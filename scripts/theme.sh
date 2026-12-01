@@ -25,7 +25,10 @@ if [ -f "$DEST/.pin" ] && [ "$(cat "$DEST/.pin")" = "$TAG $SHA" ]; then
 fi
 
 mkdir -p target
-curl -fsSL --retry 3 -o target/theme.tar.gz "$URL"
+# A GitHub release download can also fail with HTTP errors that curl
+# normally excludes from its retry policy.
+curl -fSL --silent --show-error --retry 5 --retry-all-errors \
+  --connect-timeout 15 --max-time 90 -o target/theme.tar.gz "$URL"
 
 GOT=$(sha256sum target/theme.tar.gz | cut -d' ' -f1)
 if [ "$GOT" != "$SHA" ]; then

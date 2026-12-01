@@ -14,8 +14,11 @@ permissions:
 jobs:
   check:
     uses: ./.github/workflows/ci.yml
+    with:
+      share-theme: true
 
   build:
+    needs: check
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -30,11 +33,11 @@ jobs:
           V=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           [ "$GITHUB_REF_NAME" = "$V" ] || { echo "::error::tag $GITHUB_REF_NAME, Cargo.toml $V"; exit 1; }
 
-      # The default theme arrives as a published archive, verified against the
-      # hash in web-theme.pin. Run on the runner rather than left to build.rs,
-      # because the cross container below does not necessarily carry curl; it
-      # finds the theme already unpacked.
-      - run: ./scripts/theme.sh
+      # Reuse the exact theme that passed the release checks on both targets.
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-default-theme
+          path: target/theme
 
       - uses: actions/setup-node@v7
         with:
@@ -57,7 +60,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: monitor-hub-${{ matrix.target }}
           path: monitor-hub-${{ matrix.target }}
 
   sing-box:
@@ -81,7 +84,7 @@ jobs:
       - run: sh scripts/build-sing-box.sh sing-box-source "${{ matrix.arch }}" "dist/monitor-sing-box-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v7
         with:
-          name: sing-box-${{ matrix.arch }}
+          name: monitor-sing-box-${{ matrix.arch }}
           path: dist/monitor-sing-box-${{ matrix.arch }}
 
   release:
@@ -96,6 +99,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: bin
+          pattern: monitor-*
           merge-multiple: true
       - run: |
           for binary in bin/monitor-sing-box-*; do
