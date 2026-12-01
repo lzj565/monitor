@@ -30,6 +30,7 @@ mod auth;
 mod blocking;
 mod command;
 mod components;
+mod config_sync;
 mod db;
 mod external_proxy;
 mod frontend;
@@ -37,6 +38,8 @@ mod hysteria2;
 mod notify;
 mod proxy;
 mod recurring;
+mod release_assets;
+mod router;
 mod uploads;
 mod zone;
 
@@ -46,10 +49,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
-use axum::extract::{Path, State};
 use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 use axum::Router;
 use chrono::{DateTime, Months, NaiveDate, Utc};
 use tokio::signal::unix::{signal, SignalKind};
@@ -58,6 +58,8 @@ use tracing::{info, warn};
 
 use agent_ws::Agent;
 use db::Db;
+pub use release_assets::proxied;
+use router::router;
 
 pub type Shared = Arc<App>;
 
@@ -72,6 +74,7 @@ pub struct App {
     /// In-memory command requests and responses, bound to the agent session
     /// that accepted each request. See `command` and `agent_ws`.
     pub commands: command::Registry,
+    config_sync: Mutex<HashMap<i64, config_sync::NodeConfigSync>>,
     /// Each node's newest traffic reading, booked about once a minute rather
     /// than with every report. Per node rather than per connection; see
     /// `agent_ws::file`.
@@ -124,6 +127,7 @@ impl App {
             restore_gate: Arc::new(tokio::sync::Mutex::new(())),
             agents: RwLock::default(),
             commands: command::Registry::default(),
+            config_sync: Mutex::new(HashMap::new()),
             readings: Mutex::default(),
             snapshot: Mutex::default(),
             throttle: auth::Throttle::default(),
@@ -190,292 +194,6 @@ fn forwarded_proto(headers: &HeaderMap) -> Option<&str> {
 /// anyway.
 pub const AGENT_REPO: &str = "lzj565/agent";
 pub const HUB_REPO: &str = "lzj565/monitor";
-
-/// The one-line installer pasted onto a new VPS.
-async fn install_script() -> Response {
-    ([(header::CONTENT_TYPE, "text/x-shellscript")], include_str!("../install.sh")).into_response()
-}
-
-/// Where the hub fetches an agent release, behind the panel's GitHub proxy when
-/// one is configured. The proxy belongs to the hub rather than to each install
-/// command: a hub that cannot reach github.com cannot relay to any node, so the
-/// answer is the same for all of them.
-///
-/// This URL is fetched on an anonymous request, so setting it redirects that
-/// path. It remains within the bounds `agent_binary` already enforces: four
-/// concurrent transfers, a response within [`RELAY_HEAD`], a capped body and a
-/// signature.
-fn release_url(app: &App, arch: &str) -> String {
-    proxied(
-        app,
-        format!(
-            "https://github.com/{AGENT_REPO}/releases/latest/download/monitor-agent-{arch}-unknown-linux-musl"
-        ),
-    )
-}
-
-/// Places the panel's GitHub proxy in front of a github.com URL when one is
-/// set. Shared by the agent relay and the theme updater: a hub that cannot reach
-/// github.com for one cannot reach it for the other.
-pub fn proxied(app: &App, url: String) -> String {
-    match app.db.get("github_proxy").filter(|v| !v.trim().is_empty()) {
-        Some(proxy) => format!("{}/{url}", proxy.trim().trim_end_matches('/')),
-        None => url,
-    }
-}
-
-/// How many release downloads the hub relays concurrently.
-///
-/// This route takes no credentials, and one request costs an outbound fetch from
-/// GitHub plus 1.8 MB of egress -- the most expensive operation an anonymous
-/// caller can request. Each transfer holds the binary whole while it is
-/// verified, at most [`MAX_AGENT_BINARY`]; this bounds how many may run, closing
-/// the same gap as the password gate in `auth`.
-///
-/// Four, because a node installs once: the load is a burst, not a sustained
-/// workload. A batch install or upgrade sent to many machines at once -- by an
-/// SSH client broadcasting one command, a provider's boot script, a parallel
-/// tool -- arrives as exactly that burst, so a request past the four waits
-/// its turn for up to [`RELAY_WAIT`] rather than being refused at once, which
-/// would fail eight of twelve parallel downloads within 2 ms. The semaphore is
-/// FIFO, and a waiting request holds its connection alone: no fetch, no buffer.
-/// Waiters are not counted, so how many can wait is bounded by the connections
-/// the process may hold, the same bound as for a client that connects and then
-/// sends nothing.
-const RELAY_SLOTS: usize = 4;
-static RELAY_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(RELAY_SLOTS);
-
-/// Longest a request waits for a relay slot before the 503. Below the 60 s nginx
-/// and the 100 s Cloudflare allow for a response head, so the refusal is the
-/// hub's own and says why; `install.sh` retries it. At about a second per
-/// transfer, four slots drain some 120 queued machines within it.
-const RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Longest a request may take to produce its response head, the wait for a
-/// slot included: below the 60 s nginx allows. The binary is verified whole
-/// before the head is sent, so the download from GitHub falls within it.
-const RELAY_HEAD: std::time::Duration = std::time::Duration::from_secs(55);
-
-/// Longest a relay may hold its permit once the response is under way.
-///
-/// Deliberately generous, since a node on a slow link must still transfer
-/// 1.8 MB; what it rules out is a transfer that never completes.
-const RELAY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// Holds a relay permit until the last byte has been sent. The handler returns
-/// once the response head is built, so a permit dropped there would gate only
-/// the fetch and leave the transfer -- the expensive part -- unbounded.
-///
-/// The permit is not held here, because "until the last byte" has no upper bound
-/// of its own: a client that stops reading leaves hyper unable to flush, hyper
-/// then stops polling this stream, and a deadline checked in `poll_next` would
-/// never run -- nor would the upstream timeout on the reqwest body, which is
-/// equally poll-driven. Four connections that accept the response and never read
-/// it would hold all four slots for as long as they remained open, and
-/// `/agent/{arch}` is the path every node installs through. The permit therefore
-/// belongs to a task with its own timer, and this end of the channel -- dropped
-/// with the body, whether it completed or the connection died -- releases it
-/// early.
-struct Metered<S> {
-    inner: S,
-    _done: tokio::sync::oneshot::Sender<()>,
-}
-
-/// Wraps `inner` and parks `permit` on a task that releases it when the body is
-/// dropped or [`RELAY_DEADLINE`] elapses, whichever comes first.
-fn metered<S>(inner: S, permit: tokio::sync::SemaphorePermit<'static>) -> Metered<S> {
-    let (_done, body_gone) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        // Either arm ends the task, which drops the permit. `body_gone` resolves
-        // as an error the moment the sender is dropped, which is the signal.
-        let _permit = permit;
-        let _ = tokio::time::timeout(RELAY_DEADLINE, body_gone).await;
-    });
-    Metered { inner, _done }
-}
-
-impl<S: futures_core::Stream + Unpin> futures_core::Stream for Metered<S> {
-    type Item = S::Item;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.inner).poll_next(cx)
-    }
-}
-
-/// The key the agent's release job signs each binary with (ed25519, the raw 32
-/// bytes). Rotating it takes a hub release.
-const AGENT_SIGNING_KEY: [u8; 32] = [
-    0x04, 0xf2, 0xcf, 0x55, 0xc9, 0xd1, 0xf8, 0x5b, 0x9b, 0xee, 0xc5, 0x88, 0x50, 0x0f, 0xd1, 0x1a, 0x81,
-    0x2a, 0x25, 0xa7, 0xb2, 0xe4, 0x31, 0xea, 0x7a, 0x86, 0x3a, 0x66, 0xbe, 0x2f, 0xd6, 0x5c,
-];
-
-/// Far above the 1.8 MB an agent weighs; bounds what a proxy can make the hub
-/// hold, four at a time under [`RELAY_GATE`].
-const MAX_AGENT_BINARY: usize = 16 << 20;
-
-/// Whether `signature` is `key`'s over `binary`.
-fn signed(key: &[u8], binary: &[u8], signature: &[u8]) -> bool {
-    use ring::signature::{UnparsedPublicKey, ED25519};
-    UnparsedPublicKey::new(&ED25519, key).verify(binary, signature).is_ok()
-}
-
-/// Whether `binary` is an ELF executable for `arch`. A signature covers the
-/// bytes alone, so a mirror could answer one architecture's request with the
-/// other's signed binary, and `install.sh` would replace a running agent with
-/// one that cannot start.
-fn built_for(binary: &[u8], arch: &str) -> bool {
-    let machine: u16 = if arch == "aarch64" { 183 } else { 62 };
-    binary.get(18..20).is_some_and(|m| u16::from_le_bytes([m[0], m[1]]) == machine)
-}
-
-/// Whether the hub may hand `binary` to `install.sh` on an `arch` machine.
-fn relayable(key: &[u8], binary: &[u8], signature: &[u8], arch: &str) -> bool {
-    signed(key, binary, signature) && built_for(binary, arch)
-}
-
-/// One GET of a release asset, whole, refused past `max` bytes.
-async fn fetch_asset(app: &App, url: &str, what: &str, max: usize) -> Result<Vec<u8>, String> {
-    let who = if url.starts_with("https://github.com/") { "GitHub" } else { "the GitHub proxy" };
-    // The default client timeout is sized for API calls; the caller bounds the
-    // download as a whole.
-    let mut res = app.http.get(url).timeout(RELAY_HEAD).send().await.map_err(|e| {
-        warn!("fetching {url} failed: {e:#}");
-        "the hub could not reach GitHub or its GitHub proxy; its log has the details".to_owned()
-    })?;
-    if !res.status().is_success() {
-        return Err(format!("{who} answered {} for the {what}", res.status()));
-    }
-    let too_large = || format!("{who} sent more than {max} bytes for the {what}");
-    let declared = res.content_length().unwrap_or(0);
-    if declared > max as u64 {
-        return Err(too_large());
-    }
-    let mut body = Vec::with_capacity(declared as usize);
-    loop {
-        match res.chunk().await {
-            Ok(Some(chunk)) if body.len() + chunk.len() <= max => body.extend_from_slice(&chunk),
-            Ok(Some(_)) => return Err(too_large()),
-            Ok(None) => return Ok(body),
-            Err(e) => {
-                warn!("reading {url} failed: {e:#}");
-                return Err("the agent download was cut off; try again".to_owned());
-            }
-        }
-    }
-}
-
-/// The verified binary as a one-item body, so [`metered`] holds the permit
-/// until it has been sent.
-struct Once(Option<axum::body::Bytes>);
-
-impl futures_core::Stream for Once {
-    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        std::task::Poll::Ready(self.0.take().map(Ok))
-    }
-}
-
-/// Serves the agent binary from the hub itself, so a node that can reach the hub
-/// can install without reaching GitHub: IPv6-only machines cannot resolve
-/// github.com, and neither can blocked networks.
-///
-/// `install.sh` executes these bytes as root on every node, and through the
-/// panel's `github_proxy` they come from a mirror the operator does not run. So
-/// the binary is held whole and relayed only under the release job's signature,
-/// fetched from the same place: a mirror can withhold or replace either, but
-/// cannot produce a signature that verifies. The key is the hub's, not the
-/// release's, so an agent release needs no hub release.
-async fn agent_binary(State(app): State<Shared>, Path(arch): Path<String>) -> Response {
-    if !matches!(arch.as_str(), "x86_64" | "aarch64") {
-        return api::answer(StatusCode::NOT_FOUND, "unknown architecture");
-    }
-    let asked = tokio::time::Instant::now();
-    let Ok(Ok(permit)) = tokio::time::timeout(RELAY_WAIT, RELAY_GATE.acquire()).await else {
-        return api::answer(StatusCode::SERVICE_UNAVAILABLE, "too many downloads in flight, try again");
-    };
-    let url = release_url(&app, &arch);
-    let sig = format!("{url}.sig");
-    // English, as `install.sh` prints it after its own English line.
-    let fetched = async {
-        let (binary, signature) = tokio::try_join!(
-            fetch_asset(&app, &url, "agent binary", MAX_AGENT_BINARY),
-            fetch_asset(&app, &sig, "agent signature", 64),
-        )?;
-        if !relayable(&AGENT_SIGNING_KEY, &binary, &signature, &arch) {
-            warn!("{url} does not match its signature or architecture; not relayed");
-            return Err(
-                "the agent binary failed its signature check, so the hub refused to relay it".to_owned()
-            );
-        }
-        Ok(binary)
-    };
-    let budget = RELAY_HEAD.saturating_sub(asked.elapsed());
-    let Ok(fetched) = tokio::time::timeout(budget, fetched).await else {
-        warn!("fetching {url} took longer than {} s; not relayed", RELAY_HEAD.as_secs());
-        return api::answer(
-            StatusCode::BAD_GATEWAY,
-            "GitHub or the GitHub proxy was too slow to deliver the agent before the response deadline",
-        );
-    };
-    match fetched {
-        Ok(binary) => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            axum::body::Body::from_stream(metered(Once(Some(binary.into())), permit)),
-        )
-            .into_response(),
-        Err(refusal) => api::answer(StatusCode::BAD_GATEWAY, refusal),
-    }
-}
-
-/// Relays the custom V2Ray-API sing-box build from the release matching this
-/// hub binary. The installer fetches the digest sidecar separately before it
-/// replaces the node's current executable.
-fn sing_box_release_url(app: &App, asset: &str) -> Option<String> {
-    let filename = match asset {
-        "amd64" => "monitor-sing-box-amd64",
-        "arm64" => "monitor-sing-box-arm64",
-        "amd64.sha256" => "monitor-sing-box-amd64.sha256",
-        "arm64.sha256" => "monitor-sing-box-arm64.sha256",
-        _ => return None,
-    };
-    let version = env!("CARGO_PKG_VERSION");
-    Some(proxied(app, format!("https://github.com/{HUB_REPO}/releases/download/v{version}/{filename}")))
-}
-
-async fn sing_box_asset(State(app): State<Shared>, Path(asset): Path<String>) -> Response {
-    let Some(url) = sing_box_release_url(&app, &asset) else {
-        return api::answer(StatusCode::NOT_FOUND, "unknown sing-box asset");
-    };
-    let Ok(Ok(permit)) = tokio::time::timeout(RELAY_WAIT, RELAY_GATE.acquire()).await else {
-        return api::answer(StatusCode::SERVICE_UNAVAILABLE, "too many downloads in flight, try again");
-    };
-    let fetched = app.http.get(&url).timeout(std::time::Duration::from_secs(120)).send().await;
-    match fetched {
-        Ok(res) if res.status().is_success() => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            axum::body::Body::from_stream(metered(Box::pin(res.bytes_stream()), permit)),
-        )
-            .into_response(),
-        Ok(res) => api::answer(
-            StatusCode::BAD_GATEWAY,
-            format!("GitHub answered {} for the sing-box release", res.status()),
-        ),
-        Err(e) => {
-            warn!("relaying sing-box asset from {url} failed: {e:#}");
-            api::answer(
-                StatusCode::BAD_GATEWAY,
-                "the hub could not reach GitHub or its GitHub proxy; its log has the details",
-            )
-        }
-    }
-}
 
 // ---- startup ----
 
@@ -709,6 +427,7 @@ async fn run() -> Result<()> {
     }
     tokio::spawn(housekeeping(app.clone()));
     tokio::spawn(command::cleanup_loop(app.clone()));
+    tokio::spawn(config_sync::config_sync_loop(app.clone()));
     tokio::spawn(commit_batches(app.clone()));
 
     tokio::spawn(notify::deliver(app.clone(), inbox));
@@ -763,171 +482,6 @@ async fn commit_batches(app: Shared) {
 /// Every route and the layers over it. The order of the layers decides which
 /// routes the body ceiling, the cross-site check and the Chinese error text
 /// cover; a test sends requests through the whole of it.
-fn router(app: Shared) -> Router {
-    Router::new()
-        // Read paths; the public page reaches these unauthenticated.
-        .route("/api/nodes/{id}/components", get(components::get).put(components::save))
-        .route("/api/me", get(api::me))
-        .route("/api/nodes", get(api::nodes))
-        .route("/api/nodes/{id}/metrics", get(api::metrics))
-        .route("/api/ws", get(api::live_ws))
-        .route("/api/themes/{short}/config", get(api::theme_config))
-        // Sign-in.
-        .route("/api/auth/login", post(auth::login))
-        .route("/api/admin/auth/login", post(auth::login))
-        .route("/api/user/auth/login", post(auth::user_login))
-        .route("/api/auth/logout", post(auth::logout))
-        .route("/api/auth/github", get(auth::github_start))
-        .route("/api/auth/github/callback", get(auth::github_callback))
-        // Panel.
-        .route("/api/nodes", post(api::create_node))
-        .route("/api/register-window", post(api::open_register).delete(api::close_register))
-        .route("/api/nodes/order", put(api::reorder_nodes))
-        .route("/api/nodes/batch", put(api::update_nodes))
-        .route("/api/nodes/{id}", put(api::update_node).delete(api::delete_node))
-        .route("/api/nodes/{id}/token", get(api::node_token).post(api::reset_token))
-        .route("/api/nodes/{id}/traffic", put(api::patch_traffic))
-        .route("/api/nodes/{id}/ping-tasks", put(api::set_node_ping_tasks))
-        .route("/api/ping-tasks", get(api::ping_tasks).post(api::save_ping_task))
-        .route("/api/ping-tasks/order", put(api::reorder_ping_tasks))
-        .route("/api/ping-tasks/{id}", delete(api::delete_ping_task))
-        .route("/api/sessions", get(api::sessions))
-        .route("/api/sessions/{id}", delete(api::delete_session))
-        .route("/api/settings", get(api::settings).put(api::save_settings))
-        .route("/api/version", get(api::versions))
-        .route("/api/notify/test", post(notify::test))
-        .route("/api/themes", get(api::themes))
-        .route("/api/themes/{short}", delete(api::delete_theme))
-        .route("/api/themes/{short}/preview", get(api::theme_preview))
-        .route("/api/themes/{short}/update", post(api::update_theme))
-        // Not under /api/themes/: a fixed segment there would shadow the theme
-        // of that name for the routes keyed by `{short}`.
-        .route("/api/theme-install", post(api::install_theme))
-        .route("/api/themes/{short}/config", put(api::save_theme_config))
-        .route("/api/db", get(api::db_stats))
-        .route("/api/db/backup", get(api::db_backup))
-        .route("/api/db/vacuum", post(api::db_vacuum))
-        .fallback(frontend::serve)
-        // Every body above is a JSON form of a few KiB at most. The ceiling also
-        // bounds a theme's saved settings, which anonymous callers read back.
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
-        // The two chunked uploads, merged after that layer rather than beneath
-        // it. They raise the ceiling on a single request to `api::MAX_CHUNK`,
-        // not on the file behind it: a 1 GiB backup arrives as 256 of the
-        // panel's 4 MiB pieces, so no reverse proxy needs to know the database
-        // size. The whole-file ceilings live on `total` and are checked on the
-        // first request.
-        .merge(
-            Router::new()
-                .route("/api/db/restore", post(api::db_restore))
-                .route("/api/themes", post(api::upload_theme))
-                .layer(tower_http::limit::RequestBodyLimitLayer::new(api::MAX_CHUNK))
-                .with_state(app.clone()),
-        )
-        .merge(
-            Router::new()
-                .route("/api/user/me", get(api::user_me))
-                .route("/api/user/me/proxies", get(api::user_proxies))
-                .route(
-                    "/api/user/me/proxies/{id}/preferences",
-                    axum::routing::patch(api::save_user_entry_preference),
-                )
-                .route("/api/user/me/proxies/order", put(api::reorder_user_entries))
-                .route("/api/user/me/subscription", get(api::user_subscription_links))
-                .route("/api/user/me/subscription-token", post(api::rotate_user_subscription_token))
-                .route("/api/subscriptions/{token}/{format}", get(api::subscription))
-                .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
-                .layer(axum::middleware::map_response(api::api_json_errors))
-                .with_state(app.clone()),
-        )
-        // Command parameters may contain the Agent's 1 MiB config string. The
-        // larger bound is isolated to these routes; all other API bodies retain
-        // the 64 KiB ceiling above.
-        .merge(
-            Router::new()
-                .route("/api/nodes/{id}/commands", post(api::create_command))
-                .route("/api/nodes/{id}/commands/{command_id}", get(api::command_status))
-                .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
-                .with_state(app.clone()),
-        )
-        .merge(
-            Router::new()
-                .route("/api/external-proxies", get(api::list_external))
-                .route("/api/external-proxies/preview", post(api::preview_external))
-                .route("/api/external-proxies/import", post(api::import_external))
-                .route(
-                    "/api/external-proxies/{id}",
-                    get(api::get_external).put(api::update_external).delete(api::delete_external),
-                )
-                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
-                .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
-                .layer(axum::middleware::map_response(api::external_no_store))
-                .layer(axum::middleware::map_response(api::api_json_errors))
-                .with_state(app.clone()),
-        )
-        // Resource V1 APIs have a JSON error contract. Keep their body limit
-        // and response mapper scoped so legacy endpoints retain text errors.
-        .merge(
-            Router::new()
-                .route(
-                    "/api/users/{id}/external-proxies",
-                    get(api::get_external_access).put(api::save_external_access),
-                )
-                .route("/api/proxies", get(api::list_all_proxies))
-                .route("/api/proxies/order", put(api::reorder_proxies))
-                .route("/api/proxy-list/order", get(api::proxy_list_order).put(api::save_proxy_list_order))
-                .route("/api/nodes/{id}/proxies", get(api::list_proxies).post(api::create_proxy))
-                .route("/api/nodes/{id}/singbox/config/preview", get(api::preview_singbox_config))
-                .route("/api/nodes/{id}/singbox/config/check", post(api::check_singbox_config))
-                .route("/api/nodes/{id}/singbox/config/apply", post(api::apply_singbox_config))
-                .route(
-                    "/api/proxies/{id}",
-                    get(api::get_proxy).put(api::update_proxy).delete(api::delete_proxy),
-                )
-                .route("/api/users", get(api::list_users).post(api::create_user))
-                .route("/api/proxy-traffic/summary", get(api::proxy_traffic_overview))
-                .route("/api/proxy-traffic/user-summary-rows", get(api::proxy_traffic_user_summary_rows))
-                .route("/api/proxy-traffic/user-rows", get(api::proxy_traffic_user_rows))
-                .route("/api/proxy-traffic/node-rows", get(api::proxy_traffic_node_rows))
-                .route("/api/proxy-traffic/users", get(api::proxy_user_traffic))
-                .route("/api/proxy-traffic/users/{id}", get(api::proxy_user_traffic_by_node))
-                .route("/api/proxy-traffic/users/{id}/reset", post(api::reset_proxy_user_traffic))
-                .route("/api/proxy-traffic/nodes", get(api::proxy_node_traffic))
-                .route("/api/proxy-traffic/nodes/{id}/reset", post(api::reset_proxy_node_traffic))
-                .route("/api/users/{id}", get(api::get_user).put(api::update_user).delete(api::delete_user))
-                .route(
-                    "/api/users/{user_id}/proxies",
-                    get(api::get_user_authorizations).put(api::replace_user_authorizations),
-                )
-                .route("/api/users/{user_id}/uuid", post(api::reset_user_uuid))
-                .route(
-                    "/api/users/{user_id}/proxies/{proxy_id}",
-                    put(api::put_user_proxy).delete(api::delete_user_proxy),
-                )
-                .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
-                .layer(axum::middleware::map_response(api::api_json_errors))
-                .with_state(app.clone()),
-        )
-        .layer(axum::middleware::from_fn(api::same_origin_writes))
-        .layer(axum::middleware::map_response(api::plain_errors))
-        // Agents, merged after those layers: `install.sh` and the agent print these
-        // replies beside their own English output, so they are left as written.
-        .merge(
-            Router::new()
-                .route("/api/agent/ws", get(agent_ws::handler))
-                .route("/api/agent/echo", get(agent_ws::echo))
-                .route("/api/agent/components", get(components::installer))
-                .route("/api/agent/register", post(api::agent_register))
-                .route("/install.sh", get(install_script))
-                .route("/agent/{arch}", get(agent_binary))
-                .route("/sing-box/{asset}", get(sing_box_asset))
-                .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
-                .with_state(app.clone()),
-        )
-        .layer(tower_http::compression::CompressionLayer::new().compress_when(compressible()))
-        .with_state(app)
-}
-
 /// Serves HTTP/1 until a stop signal, then lets in-flight requests finish.
 ///
 /// `axum::serve` gives hyper no timer, and without one hyper enforces no
@@ -1321,7 +875,9 @@ impl Drop for TempDir {
 mod tests {
     use super::*;
 
+    use axum::extract::State;
     use axum::http::{StatusCode, Uri};
+    use axum::response::Response;
     use chrono::{Local, TimeZone};
 
     /// The reports' writes reach the file within a `db::BATCH` while nothing
@@ -1348,32 +904,6 @@ mod tests {
         assert_eq!(rows(), 0, "the write waits in the open batch");
         tokio::time::sleep(db::BATCH).await;
         assert_eq!(rows(), 1, "the next tick committed it");
-    }
-
-    #[test]
-    fn only_a_binary_signed_with_the_key_is_relayed() {
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let key = pair.public_key().as_ref();
-        let binary = b"\x7fELF agent".to_vec();
-        let signature = pair.sign(&binary);
-        assert!(signed(key, &binary, signature.as_ref()));
-        let mut swapped = binary.clone();
-        swapped[5] ^= 1;
-        assert!(!signed(key, &swapped, signature.as_ref()), "a replaced binary");
-        assert!(!signed(&AGENT_SIGNING_KEY, &binary, signature.as_ref()), "another key's signature");
-        assert!(!signed(key, &binary, &[]), "no signature");
-        let mut elf = vec![0u8; 64];
-        elf[18] = 62;
-        assert!(built_for(&elf, "x86_64") && !built_for(&elf, "aarch64"), "the other architecture's binary");
-
-        // Relayed only with both: the signature alone passes the other
-        // architecture's signed binary, the architecture alone a replaced one.
-        let elf_signature = pair.sign(&elf);
-        assert!(relayable(key, &elf, elf_signature.as_ref(), "x86_64"));
-        assert!(!relayable(key, &elf, elf_signature.as_ref(), "aarch64"));
-        assert!(!relayable(key, &elf, signature.as_ref(), "x86_64"));
     }
 
     /// The limit only moves up, so raising it here cannot disturb another test.
@@ -1703,20 +1233,6 @@ mod tests {
         assert!(app.public_page());
     }
 
-    /// A stream that ends immediately, standing in for a release.
-    struct Nothing;
-
-    impl futures_core::Stream for Nothing {
-        type Item = ();
-
-        fn poll_next(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<()>> {
-            std::task::Poll::Ready(None)
-        }
-    }
-
     /// Without a timer hyper would wait for a request head forever, both on a
     /// fresh connection and between keep-alive requests.
     #[tokio::test(start_paused = true)]
@@ -1737,76 +1253,6 @@ mod tests {
                 tokio::time::timeout(std::time::Duration::from_secs(31), conn.read_to_end(&mut rest)).await;
             assert!(matches!(closed, Ok(Ok(_))), "the {name} connection is still open");
         }
-    }
-
-    /// The gate is worthless if the permit is released when the handler returns:
-    /// the head is built in microseconds while the 1.8 MB behind it is the cost.
-    /// The permit therefore outlives the handler, and -- since "until the last
-    /// byte" is the client's decision -- no longer than RELAY_DEADLINE.
-    #[tokio::test(start_paused = true)]
-    async fn a_relay_permit_follows_the_body_but_not_past_the_deadline() {
-        let queued: Vec<_> =
-            (1..RELAY_SLOTS).map(|_| RELAY_GATE.try_acquire().expect("up to the limit")).collect();
-        let body = metered(Nothing, RELAY_GATE.try_acquire().expect("the last slot"));
-        tokio::task::yield_now().await;
-        assert!(RELAY_GATE.try_acquire().is_err(), "every slot is taken");
-
-        // A body that ends, or a connection that dies, returns the slot
-        // immediately rather than waiting out the deadline.
-        drop(body);
-        tokio::task::yield_now().await;
-        let finished = RELAY_GATE.try_acquire().expect("a finished download gives its slot back");
-        drop(finished);
-
-        // A client that accepts the response and then reads nothing never polls
-        // the body, so the body cannot time itself out. Only an independent timer
-        // can, which is why the permit does not travel with it.
-        let stalled = metered(Nothing, RELAY_GATE.try_acquire().expect("the last slot"));
-        tokio::task::yield_now().await;
-        assert!(RELAY_GATE.try_acquire().is_err());
-        tokio::time::advance(RELAY_DEADLINE + std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(RELAY_GATE.try_acquire().is_ok(), "a transfer that never finishes still gives its slot back");
-        drop((stalled, queued));
-    }
-
-    /// The proxy is a hub setting rather than an install-command argument, so
-    /// this is the only place the URL is built. A trailing slash in the setting
-    /// must not become a double slash the proxy will not match.
-    #[test]
-    fn a_github_proxy_prefixes_the_release_url_and_an_empty_one_does_not() {
-        let app = app("");
-        let direct = release_url(&app, "x86_64");
-        assert!(direct.starts_with("https://github.com/lzj565/agent/releases/"), "{direct}");
-
-        for set in ["https://ghfast.top", "https://ghfast.top/", "  https://ghfast.top/  "] {
-            app.db.set("github_proxy", set).unwrap();
-            assert_eq!(release_url(&app, "x86_64"), format!("https://ghfast.top/{direct}"), "{set:?}");
-        }
-        // Cleared in the panel, which stores an empty string rather than removing
-        // the row.
-        app.db.set("github_proxy", "").unwrap();
-        assert_eq!(release_url(&app, "x86_64"), direct);
-    }
-
-    #[test]
-    fn sing_box_assets_are_pinned_to_the_running_hub_release_and_proxy_setting() {
-        let app = app("");
-        let direct = sing_box_release_url(&app, "amd64").unwrap();
-        assert_eq!(
-            direct,
-            format!(
-                "https://github.com/lzj565/monitor/releases/download/v{}/monitor-sing-box-amd64",
-                env!("CARGO_PKG_VERSION")
-            )
-        );
-        assert!(sing_box_release_url(&app, "arm64.sha256")
-            .unwrap()
-            .ends_with("/monitor-sing-box-arm64.sha256"));
-        assert!(sing_box_release_url(&app, "unknown").is_none());
-
-        app.db.set("github_proxy", "https://ghfast.top/").unwrap();
-        assert_eq!(sing_box_release_url(&app, "amd64").unwrap(), format!("https://ghfast.top/{direct}"));
     }
 
     #[test]

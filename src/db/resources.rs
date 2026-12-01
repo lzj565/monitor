@@ -7,12 +7,13 @@ fn stored_snell_config(draft: &Value, previous: Option<&Value>) -> Value {
     let version =
         draft["snell"]["version"].as_u64().or_else(|| previous.map(crate::proxy::snell_version)).unwrap_or(6);
     let mut config = serde_json::json!({"snell":{"version":version}});
-    let psk = draft["snell"]
-        .get("psk_override")
-        .or_else(|| previous.and_then(|config| config["snell"].get("psk_override")));
-    if let Some(psk) = psk.and_then(Value::as_str) {
-        config["snell"]["psk_override"] = psk.into();
-    }
+    let psk = draft["snell"]["psk_override"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| previous.and_then(|config| config["snell"]["psk_override"].as_str()))
+        .map(str::to_owned)
+        .unwrap_or_else(crate::auth::random_token);
+    config["snell"]["psk_override"] = psk.into();
     config
 }
 
@@ -93,6 +94,9 @@ impl Db {
              SELECT id,?1,1,'{}',?2,?2 FROM users WHERE auto_authorize_new_proxies=1",
             params![id, now],
         )?;
+        if matches!(draft.protocol.as_str(), "vless" | "hysteria2" | "snell") {
+            put_setting(&tx, &format!("singbox_managed_node_{node_id}"), "1")?;
+        }
         tx.commit()?;
         Ok(Ok(id))
     }
@@ -103,7 +107,12 @@ impl Db {
         target_node_id: Option<i64>,
         draft: &ProxyDraft,
     ) -> Result<std::result::Result<(), ProxyWriteIssue>> {
-        let previous = self.proxy(id)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let previous = tx.query_row(
+            "SELECT id,node_id,name,include_node_name,protocol,address_type,address,port,enabled,flow,config,created_at,updated_at,sort FROM proxies WHERE id=?1",
+            [id], row_to_proxy,
+        ).optional()?;
         let stored = if draft.protocol == "hysteria2" {
             crate::hysteria2::persisted_config(&draft.config, previous.as_ref().map(|p| &p.config))?
         } else if draft.protocol == "snell" {
@@ -113,25 +122,24 @@ impl Db {
             draft.config.clone()
         };
         let config = serde_json::to_string(&stored)?;
-        let conn = self.conn();
         let current_node_id: Option<i64> =
-            conn.query_row("SELECT node_id FROM proxies WHERE id=?1", [id], |r| r.get(0)).optional()?;
+            tx.query_row("SELECT node_id FROM proxies WHERE id=?1", [id], |r| r.get(0)).optional()?;
         let Some(current_node_id) = current_node_id else {
             return Ok(Err(ProxyWriteIssue::ProxyNotFound));
         };
         let node_id = target_node_id.unwrap_or(current_node_id);
         let node_exists: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE id=?1)", [node_id], |r| r.get(0))?;
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE id=?1)", [node_id], |r| r.get(0))?;
         if !node_exists {
             return Ok(Err(ProxyWriteIssue::NodeNotFound));
         }
-        if proxy_name_in_use(&conn, node_id, draft, Some(id))? {
+        if proxy_name_in_use(&tx, node_id, draft, Some(id))? {
             return Ok(Err(ProxyWriteIssue::NameConflict));
         }
-        if draft.enabled && port_in_use(&conn, node_id, draft.port, Some(id))? {
+        if draft.enabled && port_in_use(&tx, node_id, draft.port, Some(id))? {
             return Ok(Err(ProxyWriteIssue::PortConflict));
         }
-        conn.execute(
+        tx.execute(
             "UPDATE proxies SET node_id=?2,name=?3,include_node_name=?4,protocol=?5,address_type=?6,address=?7,port=?8,
                                 enabled=?9,flow=COALESCE(?10,flow),config=?11,updated_at=?12 WHERE id=?1",
             params![
@@ -149,6 +157,10 @@ impl Db {
                 Utc::now().timestamp()
             ],
         )?;
+        if matches!(draft.protocol.as_str(), "vless" | "hysteria2" | "snell") {
+            put_setting(&tx, &format!("singbox_managed_node_{node_id}"), "1")?;
+        }
+        tx.commit()?;
         Ok(Ok(()))
     }
 
@@ -190,426 +202,6 @@ impl Db {
                 row_to_user,
             )
             .optional()?)
-    }
-
-    pub fn proxy_user_traffic(&self) -> Result<Vec<ProxyUserTrafficSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT u.id,u.username,COALESCE(SUM(t.uplink_bytes),0),COALESCE(SUM(t.downlink_bytes),0),
-                    MAX(t.last_seen_at),MAX(t.reset_at),u.traffic_limit
-             FROM users u LEFT JOIN proxy_user_traffic t ON t.user_id=u.id
-             GROUP BY u.id ORDER BY u.id",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ProxyUserTrafficSummary {
-                    user_id: r.get(0)?,
-                    username: r.get(1)?,
-                    uplink_bytes: r.get(2)?,
-                    downlink_bytes: r.get(3)?,
-                    last_seen_at: r.get(4)?,
-                    reset_at: r.get(5)?,
-                    traffic_limit: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
-    pub fn proxy_traffic_user_summary_rows(
-        &self,
-        query: Option<&str>,
-        page: i64,
-        page_size: i64,
-        now: i64,
-    ) -> Result<ProxyTrafficPage<ProxyTrafficUserSummaryRow>> {
-        let conn = self.conn();
-        let pattern = query.map(|q| format!("%{q}%"));
-        let today =
-            DateTime::from_timestamp(now, 0).context("invalid timestamp")?.with_timezone(&Local).date_naive();
-        let total = conn.query_row(
-            "SELECT COUNT(*) FROM users WHERE (?1 IS NULL OR username LIKE ?1 COLLATE NOCASE)",
-            [&pattern],
-            |r| r.get(0),
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT u.id,u.username,COALESCE(SUM(t.uplink_bytes),0) AS up,
-                    COALESCE(SUM(t.downlink_bytes),0) AS down,u.traffic_limit,u.traffic_reset_day
-             FROM users u LEFT JOIN proxy_user_traffic t ON t.user_id=u.id
-             WHERE (?1 IS NULL OR u.username LIKE ?1 COLLATE NOCASE)
-             GROUP BY u.id ORDER BY up+down DESC,u.id LIMIT ?2 OFFSET ?3",
-        )?;
-        let items = stmt
-            .query_map(params![pattern, page_size, (page - 1).saturating_mul(page_size)], |r| {
-                let uplink_bytes: i64 = r.get(2)?;
-                let downlink_bytes: i64 = r.get(3)?;
-                Ok(ProxyTrafficUserSummaryRow {
-                    user_id: r.get(0)?,
-                    username: r.get(1)?,
-                    uplink_bytes,
-                    downlink_bytes,
-                    total_bytes: uplink_bytes.saturating_add(downlink_bytes),
-                    traffic_limit: r.get(4)?,
-                    next_reset_date: next_user_reset_date(today, r.get(5)?),
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(ProxyTrafficPage { items, page, page_size, total })
-    }
-
-    pub fn proxy_user_traffic_by_node(&self, user_id: i64) -> Result<Vec<ProxyUserTrafficByNode>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT t.user_id,t.node_id,n.name,t.uplink_bytes,t.downlink_bytes,t.last_seen_at,t.reset_at
-             FROM proxy_user_traffic t JOIN node n ON n.id=t.node_id
-             WHERE t.user_id=?1 ORDER BY n.sort,n.id",
-        )?;
-        let rows = stmt
-            .query_map([user_id], |r| {
-                Ok(ProxyUserTrafficByNode {
-                    user_id: r.get(0)?,
-                    node_id: r.get(1)?,
-                    node_name: r.get(2)?,
-                    uplink_bytes: r.get(3)?,
-                    downlink_bytes: r.get(4)?,
-                    last_seen_at: r.get(5)?,
-                    reset_at: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
-    pub fn proxy_node_traffic(&self) -> Result<Vec<ProxyNodeTrafficSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT n.id,n.name,COALESCE(t.uplink_bytes,0),COALESCE(t.downlink_bytes,0),t.last_seen_at,t.reset_at
-             FROM node n LEFT JOIN proxy_node_traffic t ON t.node_id=n.id ORDER BY n.sort,n.id",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ProxyNodeTrafficSummary {
-                    node_id: r.get(0)?,
-                    node_name: r.get(1)?,
-                    uplink_bytes: r.get(2)?,
-                    downlink_bytes: r.get(3)?,
-                    last_seen_at: r.get(4)?,
-                    reset_at: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
-    /// Overview totals use the user table as the single business-traffic
-    /// dimension. `active_users` means sampled recently, not necessarily
-    /// transferring bytes at this instant.
-    pub fn proxy_traffic_overview(&self, active_since: i64) -> Result<ProxyTrafficOverview> {
-        let conn = self.conn();
-        let (uplink_bytes, downlink_bytes, active_users) = conn.query_row(
-            "SELECT COALESCE(SUM(uplink_bytes),0),COALESCE(SUM(downlink_bytes),0),
-                    COUNT(DISTINCT CASE WHEN last_seen_at>=?1 THEN user_id END)
-             FROM proxy_user_traffic",
-            [active_since],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-        )?;
-        Ok(ProxyTrafficOverview {
-            uplink_bytes,
-            downlink_bytes,
-            total_bytes: uplink_bytes.saturating_add(downlink_bytes),
-            active_users,
-        })
-    }
-
-    /// Stored user counters at their native `(user_id,node_id)` granularity.
-    pub fn proxy_traffic_user_rows(
-        &self,
-        query: Option<&str>,
-        node_id: Option<i64>,
-        sort: &str,
-        descending: bool,
-        page: i64,
-        page_size: i64,
-    ) -> Result<ProxyTrafficPage<ProxyTrafficUserRow>> {
-        let conn = self.conn();
-        let pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{q}%"));
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM proxy_user_traffic t
-             JOIN users u ON u.id=t.user_id JOIN node n ON n.id=t.node_id
-             WHERE (?1 IS NULL OR t.node_id=?1)
-               AND (?2 IS NULL OR u.username LIKE ?2 COLLATE NOCASE OR n.name LIKE ?2 COLLATE NOCASE)",
-            params![node_id, pattern],
-            |r| r.get(0),
-        )?;
-        let order_by = traffic_order_by(sort, descending, "t.uplink_bytes", "t.downlink_bytes");
-        let sql = format!(
-            "SELECT t.user_id,u.username,t.node_id,n.name,t.uplink_bytes,t.downlink_bytes,t.last_seen_at
-             FROM proxy_user_traffic t
-             JOIN users u ON u.id=t.user_id JOIN node n ON n.id=t.node_id
-             WHERE (?1 IS NULL OR t.node_id=?1)
-               AND (?2 IS NULL OR u.username LIKE ?2 COLLATE NOCASE OR n.name LIKE ?2 COLLATE NOCASE)
-             ORDER BY {order_by},t.user_id,t.node_id LIMIT ?3 OFFSET ?4"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let offset = page.saturating_sub(1).saturating_mul(page_size);
-        let items = stmt
-            .query_map(params![node_id, pattern, page_size, offset], |r| {
-                let uplink_bytes: i64 = r.get(4)?;
-                let downlink_bytes: i64 = r.get(5)?;
-                Ok(ProxyTrafficUserRow {
-                    user_id: r.get(0)?,
-                    username: r.get(1)?,
-                    node_id: r.get(2)?,
-                    node_name: r.get(3)?,
-                    uplink_bytes,
-                    downlink_bytes,
-                    total_bytes: uplink_bytes.saturating_add(downlink_bytes),
-                    last_seen_at: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(ProxyTrafficPage { items, page, page_size, total })
-    }
-
-    /// One row per server hosting proxies, backed by `proxy_node_traffic`.
-    /// Protocol metadata is an aggregate of the configured proxies on that
-    /// server; traffic itself is never inferred from user counters.
-    pub fn proxy_traffic_node_rows(
-        &self,
-        query: Option<&str>,
-        node_id: Option<i64>,
-        sort: &str,
-        descending: bool,
-        pagination: (i64, i64),
-        include_proxies: bool,
-    ) -> Result<ProxyTrafficPage<ProxyTrafficNodeRow>> {
-        let (page, page_size) = pagination;
-        let conn = self.conn();
-        let pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{q}%"));
-        let scope = "(EXISTS(SELECT 1 FROM proxies p0 WHERE p0.node_id=n.id) OR t.node_id IS NOT NULL)";
-        let total_sql = format!(
-            "SELECT COUNT(*) FROM node n LEFT JOIN proxy_node_traffic t ON t.node_id=n.id
-             WHERE {scope} AND (?1 IS NULL OR n.id=?1) AND (?2 IS NULL OR n.name LIKE ?2 COLLATE NOCASE)"
-        );
-        let total: i64 = conn.query_row(&total_sql, params![node_id, pattern], |r| r.get(0))?;
-        let order_by =
-            traffic_order_by(sort, descending, "COALESCE(t.uplink_bytes,0)", "COALESCE(t.downlink_bytes,0)");
-        let sql = format!(
-            "SELECT n.id,n.name,COALESCE(t.uplink_bytes,0),COALESCE(t.downlink_bytes,0),t.last_seen_at,
-                    GROUP_CONCAT(DISTINCT p.protocol)
-             FROM node n LEFT JOIN proxy_node_traffic t ON t.node_id=n.id
-             LEFT JOIN proxies p ON p.node_id=n.id AND p.enabled=1
-             WHERE {scope} AND (?1 IS NULL OR n.id=?1) AND (?2 IS NULL OR n.name LIKE ?2 COLLATE NOCASE)
-             GROUP BY n.id ORDER BY {order_by},n.sort,n.id LIMIT ?3 OFFSET ?4"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let offset = page.saturating_sub(1).saturating_mul(page_size);
-        let mut items: Vec<ProxyTrafficNodeRow> = stmt
-            .query_map(params![node_id, pattern, page_size, offset], |r| {
-                let uplink_bytes: i64 = r.get(2)?;
-                let downlink_bytes: i64 = r.get(3)?;
-                let protocols: Option<String> = r.get(5)?;
-                Ok(ProxyTrafficNodeRow {
-                    proxies: Vec::new(),
-                    node_id: r.get(0)?,
-                    node_name: r.get(1)?,
-                    protocols: protocols
-                        .unwrap_or_default()
-                        .split(',')
-                        .filter(|protocol| !protocol.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                    uplink_bytes,
-                    downlink_bytes,
-                    total_bytes: uplink_bytes.saturating_add(downlink_bytes),
-                    last_seen_at: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        if include_proxies && !items.is_empty() {
-            let ids = items.iter().map(|row| row.node_id.to_string()).collect::<Vec<_>>().join(",");
-            let sql = format!(
-                "SELECT node_id,id,name,protocol,enabled,include_node_name
-                 FROM proxies WHERE node_id IN ({ids}) ORDER BY id"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut proxies = HashMap::<i64, Vec<TrafficProxySummary>>::new();
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    TrafficProxySummary {
-                        id: r.get(1)?,
-                        name: r.get(2)?,
-                        protocol: r.get(3)?,
-                        enabled: r.get(4)?,
-                        include_node_name: r.get(5)?,
-                    },
-                ))
-            })? {
-                let (id, proxy) = row?;
-                proxies.entry(id).or_default().push(proxy);
-            }
-            for row in &mut items {
-                row.proxies = proxies.remove(&row.node_id).unwrap_or_default();
-            }
-        }
-        Ok(ProxyTrafficPage { items, page, page_size, total })
-    }
-
-    pub fn reset_due_user_traffic(&self, now: i64) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        reset_due_user_traffic(&tx, now)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn reset_proxy_user_traffic(&self, user_id: i64, now: i64) -> Result<bool> {
-        let conn = self.conn();
-        let exists: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [user_id], |r| r.get(0))?;
-        if !exists {
-            return Ok(false);
-        }
-        conn.execute(
-            "UPDATE proxy_user_traffic SET uplink_bytes=0,downlink_bytes=0,reset_at=?2,updated_at=?2
-             WHERE user_id=?1",
-            params![user_id, now],
-        )?;
-        Ok(true)
-    }
-
-    pub fn reset_proxy_node_traffic(&self, node_id: i64, now: i64) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let exists: bool =
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM node WHERE id=?1)", [node_id], |r| r.get(0))?;
-        if !exists {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,reset_at,created_at,updated_at)
-             VALUES(?1,0,0,?2,?2,?2)
-             ON CONFLICT(node_id) DO UPDATE SET uplink_bytes=0,downlink_bytes=0,reset_at=excluded.reset_at,
-                                                updated_at=excluded.updated_at",
-            params![node_id, now],
-        )?;
-        tx.commit()?;
-        Ok(true)
-    }
-
-    /// Books one complete Core snapshot atomically. Missing counters for a
-    /// currently configured user or inbound are zero; the first observation
-    /// establishes a baseline and contributes no historical Core bytes.
-    pub fn record_proxy_traffic(
-        &self,
-        node_id: i64,
-        users: &HashMap<String, ProxyTrafficCounter>,
-        inbounds: &HashMap<String, ProxyTrafficCounter>,
-        now: i64,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            users.values().chain(inbounds.values()).all(|c| c.uplink >= 0 && c.downlink >= 0),
-            "Core traffic counters must be non-negative"
-        );
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        reset_due_user_traffic(&tx, now)?;
-        let proxy_ids = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM proxies WHERE node_id=?1 AND enabled=1 AND protocol IN ('vless','hysteria2','snell') ORDER BY id",
-            )?;
-            let rows = stmt.query_map([node_id], |r| r.get::<_, i64>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let configured_users = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT u.id,u.username FROM users u
-                 JOIN user_proxy_authorizations a ON a.user_id=u.id
-                 JOIN proxies p ON p.id=a.proxy_id
-                 WHERE p.node_id=?1 AND p.protocol IN ('vless','hysteria2','snell') AND p.enabled=1 AND a.enabled=1 AND u.enabled=1
-                       AND (u.expires_at IS NULL OR u.expires_at>?2)
-                 ORDER BY u.id",
-            )?;
-            let rows =
-                stmt.query_map(params![node_id, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let mut inbound_total = ProxyTrafficCounter::default();
-        for proxy_id in proxy_ids {
-            let tag = format!("proxy-{proxy_id}");
-            let reading = inbounds.get(&tag).copied().unwrap_or_default();
-            inbound_total.uplink = inbound_total
-                .uplink
-                .checked_add(reading.uplink)
-                .context("inbound uplink total exceeds SQLite integer range")?;
-            inbound_total.downlink = inbound_total
-                .downlink
-                .checked_add(reading.downlink)
-                .context("inbound downlink total exceeds SQLite integer range")?;
-        }
-
-        for (user_id, username) in configured_users {
-            let current = users.get(&username).copied().unwrap_or_default();
-            let previous: Option<(i64, i64, Option<i64>, Option<i64>)> = tx
-                .query_row(
-                    "SELECT uplink_bytes,downlink_bytes,last_uplink_counter,last_downlink_counter
-                     FROM proxy_user_traffic WHERE user_id=?1 AND node_id=?2",
-                    params![user_id, node_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let (total_up, total_down) = match previous {
-                Some((up, down, last_up, last_down)) => (
-                    up.checked_add(counter_delta(current.uplink, last_up))
-                        .context("user uplink total exceeds SQLite integer range")?,
-                    down.checked_add(counter_delta(current.downlink, last_down))
-                        .context("user downlink total exceeds SQLite integer range")?,
-                ),
-                None => (0, 0),
-            };
-            tx.execute(
-                "INSERT INTO proxy_user_traffic(user_id,node_id,uplink_bytes,downlink_bytes,
-                                                last_uplink_counter,last_downlink_counter,last_seen_at,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?7)
-                 ON CONFLICT(user_id,node_id) DO UPDATE SET uplink_bytes=excluded.uplink_bytes,
-                     downlink_bytes=excluded.downlink_bytes,last_uplink_counter=excluded.last_uplink_counter,
-                     last_downlink_counter=excluded.last_downlink_counter,last_seen_at=excluded.last_seen_at,
-                     updated_at=excluded.updated_at",
-                params![user_id, node_id, total_up, total_down, current.uplink, current.downlink, now],
-            )?;
-        }
-
-        let previous: Option<(i64, i64, Option<i64>, Option<i64>)> = tx
-            .query_row(
-                "SELECT uplink_bytes,downlink_bytes,last_uplink_counter,last_downlink_counter
-                 FROM proxy_node_traffic WHERE node_id=?1",
-                [node_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let (total_up, total_down) = match previous {
-            Some((up, down, last_up, last_down)) => (
-                up.checked_add(counter_delta(inbound_total.uplink, last_up))
-                    .context("node uplink total exceeds SQLite integer range")?,
-                down.checked_add(counter_delta(inbound_total.downlink, last_down))
-                    .context("node downlink total exceeds SQLite integer range")?,
-            ),
-            None => (0, 0),
-        };
-        tx.execute(
-            "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_uplink_counter,
-                                             last_downlink_counter,last_seen_at,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?6)
-             ON CONFLICT(node_id) DO UPDATE SET uplink_bytes=excluded.uplink_bytes,
-                 downlink_bytes=excluded.downlink_bytes,last_uplink_counter=excluded.last_uplink_counter,
-                 last_downlink_counter=excluded.last_downlink_counter,last_seen_at=excluded.last_seen_at,
-                 updated_at=excluded.updated_at",
-            params![node_id, total_up, total_down, inbound_total.uplink, inbound_total.downlink, now],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn user_login_record(&self, username: &str) -> Result<Option<UserLoginRecord>> {
@@ -674,21 +266,6 @@ impl Db {
         Ok(())
     }
 
-    pub fn user_traffic_overview(&self, user_id: i64, reset_day: u32, now: i64) -> Result<serde_json::Value> {
-        let conn = self.conn();
-        let (up,down): (i64,i64) = conn.query_row(
-            "SELECT COALESCE(SUM(uplink_bytes),0),COALESCE(SUM(downlink_bytes),0) FROM proxy_user_traffic WHERE user_id=?1",
-            [user_id], |r| Ok((r.get(0)?,r.get(1)?)))?;
-        let today =
-            DateTime::from_timestamp(now, 0).context("invalid timestamp")?.with_timezone(&Local).date_naive();
-        let next = next_user_reset_date(today, reset_day);
-        Ok(serde_json::json!({
-            "uplink_bytes": up, "downlink_bytes": down,
-            "next_reset_date": next.map(|date| date.to_string()),
-            "reset_days_remaining": next.map(|date| (date-today).num_days()),
-        }))
-    }
-
     pub fn active_user_portal_proxies(&self, id: i64, now: i64) -> Result<Vec<UserPortalProxy>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -748,8 +325,7 @@ impl Db {
             }
             if proxy.protocol == "snell" {
                 if let Some(stored) = self.proxy(proxy.id)? {
-                    let node_proxies = self.proxies_for_node(stored.node_id)?;
-                    proxy.snell_psk = Some(crate::proxy::snell_psk(&stored.config, &node_proxies).to_owned());
+                    proxy.snell_psk = Some(crate::proxy::snell_psk(&stored.config)?.to_owned());
                     proxy.snell_version = Some(crate::proxy::snell_version(&stored.config));
                 }
             }
@@ -1201,344 +777,6 @@ impl Db {
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
-
-    /// Creates a node and returns its id.
-    ///
-    /// One transaction: `accumulate` reads the `traffic` row on every report, so
-    /// a node lacking one cannot report. The node also takes every `auto_join`
-    /// probe here, at most [`Self::MAX_PROBES_PER_NODE`] rows, a limit
-    /// `save_ping_task` enforces.
-    pub fn create_node(&self, n: &Node, token: &str) -> Result<i64> {
-        self.create_node_with_components(n, token, &InstallChoices::default())
-    }
-    pub fn create_node_with_components(
-        &self,
-        n: &Node,
-        token: &str,
-        choices: &InstallChoices,
-    ) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let id = next_id(&tx, "node")?;
-        tx.execute(
-            // A new node goes first, where the one who just added it looks. The
-            // caller sends sort 0, which would tie with whatever the last reorder
-            // placed first.
-            "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
-                               expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
-                               group_name, traffic_reset_time, billing_timezone, traffic_base)
-             VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?16,?17)",
-            params![
-                n.name,
-                token,
-                n.public,
-                n.price,
-                n.currency,
-                n.billing_cycle,
-                n.expires_at,
-                n.remark,
-                n.traffic_limit,
-                n.traffic_mode,
-                n.traffic_reset_day,
-                Utc::now().timestamp(),
-                "",
-                id,
-                n.traffic_reset_time,
-                n.billing_timezone,
-                if n.traffic_base == 1000 { 1000 } else { 1024 }
-            ],
-        )?;
-        // Created in a group, it joins that group's rows as a node moved into it
-        // later would, rather than drag the group's tab to the front.
-        if !n.group.is_empty() {
-            Self::gather_into_group(&tx, &[id], &n.group)?;
-            tx.execute("UPDATE node SET group_name=?1 WHERE id=?2", params![n.group, id])?;
-        }
-        // Only a registration without `--name` arrives unnamed; the panel
-        // requires a name.
-        if n.name.is_empty() {
-            tx.execute("UPDATE node SET name = ?1 WHERE id = ?2", params![format!("节点 {id}"), id])?;
-        }
-        seed_components(&tx, id, choices)?;
-        tx.execute("INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
-        tx.execute(
-            "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join",
-            [id],
-        )?;
-        tx.commit()?;
-        Ok(id)
-    }
-
-    /// How many nodes were created at or after `ts`. Bounds what one registration
-    /// window can add; see `api::REGISTER_LIMIT`.
-    pub fn nodes_created_since(&self, ts: i64) -> Result<i64> {
-        Ok(self.conn().query_row("SELECT COUNT(*) FROM node WHERE created_at >= ?1", [ts], |r| r.get(0))?)
-    }
-
-    /// Records when the node last reported, with the capacities that report
-    /// carried. Written with each metric row and once more as the session ends,
-    /// so an offline node shows the disk it last had rather than the one it
-    /// connected with. A capacity absent from `metrics` keeps its stored value.
-    pub fn touch_seen(&self, id: i64, ts: i64, metrics: &serde_json::Value) -> Result<()> {
-        let n = |k: &str| metrics.get(k).and_then(serde_json::Value::as_i64);
-        self.batched()?
-            .prepare_cached(
-                "UPDATE node SET last_seen=?2, mem_total=COALESCE(?3,mem_total),
-                                 swap_total=COALESCE(?4,swap_total), disk_total=COALESCE(?5,disk_total)
-                 WHERE id=?1",
-            )?
-            .execute(params![id, ts, n("mem_total"), n("swap_total"), n("disk_total")])?;
-        Ok(())
-    }
-
-    /// False when no node has this id.
-    pub fn update_node(&self, id: i64, n: &NodePatch) -> Result<bool> {
-        self.update_nodes(&[id], n)
-    }
-
-    /// Applies one patch to every node in `ids` in a single transaction. False,
-    /// with nothing written, when any of them no longer exists: a batch applied
-    /// to part of what was selected would leave the panel to work out which part.
-    pub fn update_nodes(&self, ids: &[i64], n: &NodePatch) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if let Some(group) = n.group.as_deref().filter(|g| !g.is_empty()) {
-            Self::gather_into_group(&tx, ids, group)?;
-        }
-        {
-            let mut update = tx.prepare(
-                "UPDATE node SET name=COALESCE(?2,name), public=COALESCE(?3,public),
-                                 price=COALESCE(?4,price), currency=COALESCE(?5,currency),
-                                 billing_cycle=COALESCE(?6,billing_cycle),
-                                 expires_at=CASE WHEN ?7 THEN ?8 ELSE expires_at END,
-                                 remark=COALESCE(?9,remark), traffic_limit=COALESCE(?10,traffic_limit),
-                                 traffic_mode=COALESCE(?11,traffic_mode),
-                                 traffic_reset_day=COALESCE(?12,traffic_reset_day),
-                                 notify=COALESCE(?13,notify), country_pin=COALESCE(?14,country_pin),
-                                 ipv4_pin=COALESCE(?15,ipv4_pin), ipv6_pin=COALESCE(?16,ipv6_pin),
-                                 group_name=COALESCE(?17,group_name),
-                                 public_remark=COALESCE(?18,public_remark),
-                                 traffic_reset_time=COALESCE(?19,traffic_reset_time),
-                                 billing_timezone=COALESCE(?20,billing_timezone),
-                                 traffic_base=COALESCE(?21,traffic_base)
-                 WHERE id=?1",
-            )?;
-            for id in ids {
-                let found = update.execute(params![
-                    id,
-                    n.name,
-                    n.public,
-                    n.price,
-                    n.currency,
-                    n.billing_cycle,
-                    n.expires_at.is_some(),
-                    n.expires_at.as_ref().and_then(|v| v.as_deref()),
-                    n.remark,
-                    n.traffic_limit,
-                    n.traffic_mode,
-                    n.traffic_reset_day,
-                    n.notify,
-                    n.country_pin,
-                    n.ipv4_pin,
-                    n.ipv6_pin,
-                    n.group,
-                    n.public_remark,
-                    n.traffic_reset_time,
-                    n.billing_timezone,
-                    n.traffic_base
-                ])?;
-                // Dropping the transaction uncommitted rolls back the nodes
-                // already updated.
-                if found == 0 {
-                    return Ok(false);
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(true)
-    }
-
-    /// Moves nodes about to enter `group` behind its last member, or to the end of
-    /// the list when it has none. Themes order groups by first appearance, so a
-    /// node entering from elsewhere in the list would otherwise drag its group's
-    /// tab along. A whole group taking a new name stays where it is.
-    fn gather_into_group(tx: &rusqlite::Transaction, ids: &[i64], group: &str) -> Result<()> {
-        let list = tx
-            .prepare("SELECT id, group_name FROM node ORDER BY sort, id")?
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let (entering, mut rest): (Vec<_>, Vec<_>) =
-            list.into_iter().partition(|(id, from)| ids.contains(id) && from != group);
-        let Some((_, first)) = entering.first() else { return Ok(()) };
-        let renamed = !first.is_empty()
-            && entering.iter().all(|(_, from)| from == first)
-            && !rest.iter().any(|(_, g)| g == first || g == group);
-        if renamed {
-            return Ok(());
-        }
-        let at = rest.iter().rposition(|(_, g)| g == group).map_or(rest.len(), |last| last + 1);
-        rest.splice(at..at, entering);
-        let mut update = tx.prepare("UPDATE node SET sort=?2 WHERE id=?1")?;
-        for (sort, (id, _)) in rest.iter().enumerate() {
-            update.execute(params![id, sort as i64])?;
-        }
-        Ok(())
-    }
-
-    pub fn set_expiry(&self, id: i64, date: &str) -> Result<()> {
-        self.conn().execute("UPDATE node SET expires_at=?2 WHERE id=?1", params![id, date])?;
-        Ok(())
-    }
-
-    pub fn set_down_since(&self, id: i64, ts: i64) -> Result<()> {
-        self.conn().execute("UPDATE node SET down_since=?2 WHERE id=?1", params![id, ts])?;
-        Ok(())
-    }
-
-    pub fn reorder_nodes(&self, ids: &[i64]) -> Result<()> {
-        self.reorder("node", ids)
-    }
-
-    pub fn reorder_proxies(&self, ids: &[i64]) -> Result<()> {
-        self.reorder("proxies", ids)
-    }
-
-    pub fn reorder_ping_tasks(&self, ids: &[i64]) -> Result<()> {
-        self.reorder("ping_task", ids)
-    }
-
-    /// Renumbers `sort` from a list that must name every row exactly once, so a
-    /// tab that missed an insert or a delete cannot renumber around it.
-    pub(super) fn reorder(&self, table: &str, ids: &[i64]) -> Result<()> {
-        let unique: HashSet<_> = ids.iter().collect();
-        if unique.len() != ids.len() {
-            refuse!("排序里有重复的条目");
-        }
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let count: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
-        if count as usize != ids.len() {
-            refuse!("列表已在别处改动，刷新后再排序");
-        }
-        let sql = format!("UPDATE {table} SET sort=?2 WHERE id=?1");
-        for (sort, id) in ids.iter().enumerate() {
-            if tx.execute(&sql, params![id, sort as i64])? != 1 {
-                refuse!("列表已在别处改动，刷新后再排序");
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// False when no node has this id.
-    pub fn delete_node(&self, id: i64) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM user_entry_preferences WHERE entry_key IN (SELECT 'proxy:'||id FROM proxies WHERE node_id=?1)",[id])?;
-        tx.execute("DELETE FROM ping_record WHERE node_id=?1", [id])?;
-        let deleted = tx.execute("DELETE FROM node WHERE id=?1", [id])? > 0;
-        tx.commit()?;
-        Ok(deleted)
-    }
-
-    /// Replaces a node's token, which immediately locks out the old one. False
-    /// when no node has this id.
-    pub fn reset_token(&self, id: i64, token: &str) -> Result<bool> {
-        Ok(self.conn().execute("UPDATE node SET token=?2 WHERE id=?1", params![id, token])? > 0)
-    }
-
-    pub fn node_by_token(&self, token: &str) -> Result<Option<i64>> {
-        Ok(self.conn().query_row("SELECT id FROM node WHERE token = ?1", [token], |r| r.get(0)).optional()?)
-    }
-
-    /// Stores the facts an agent sends on connect and again whenever they change,
-    /// and reports whether the node still requires a country lookup for `source`,
-    /// the address `agent_ws::country_source` chose. An empty `source` has no
-    /// country and is never owed one. Capacities are not among them, even where an agent still
-    /// sends them: they change with every mount, and [`Db::touch_seen`] keeps
-    /// them from the reports.
-    ///
-    /// A new source invalidates the previous country, so the two move together in
-    /// one statement: `SET` reads the row as it was, so the comparison is against
-    /// the stored address rather than the one being written. The pair replaced
-    /// moves to `country_prev_ip` / `country_prev` if it had an answer, and a
-    /// source equal to that address takes its answer back without a lookup.
-    pub fn save_facts(&self, id: i64, f: &serde_json::Value, ip: &str, source: &str) -> Result<bool> {
-        // Six of these -- os, kernel, arch, virt, cpu_name, agent_version -- go
-        // straight into the anonymous public frame, which is rebuilt and pushed to
-        // every viewer every two seconds, so without a ceiling one node would
-        // determine that frame's size. 128 rather than 64: a real PRETTY_NAME runs
-        // to about 60 characters and a CPU model to about 50.
-        let s = |k: &str| reported_text(f.get(k).and_then(|v| v.as_str()).unwrap_or(""), 128);
-        let n = |k: &str| f.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE node SET hostname=?2, os=?3, kernel=?4, arch=?5, virt=?6, cpu_name=?7,
-                             cpu_cores=?8, agent_version=?9, ip=?10, ipv4=?11, ipv6=?12, country_ip=?13,
-                             country=CASE WHEN country_ip=?13 THEN country
-                                          WHEN country_prev_ip=?13 THEN country_prev ELSE '' END,
-                             country_prev_ip=CASE WHEN country_ip=?13 OR country='' THEN country_prev_ip
-                                                  ELSE country_ip END,
-                             country_prev=CASE WHEN country_ip=?13 OR country='' THEN country_prev
-                                               ELSE country END
-             WHERE id=?1",
-            params![
-                id,
-                s("hostname"),
-                s("os"),
-                s("kernel"),
-                s("arch"),
-                s("virt"),
-                s("cpu_name"),
-                n("cpu_cores"),
-                s("agent_version"),
-                ip,
-                s("ipv4"),
-                s("ipv6"),
-                source
-            ],
-        )?;
-        let blank: bool = conn.query_row("SELECT country = '' FROM node WHERE id=?1", [id], |r| r.get(0))?;
-        Ok(blank && !source.is_empty())
-    }
-
-    /// Whether the node still lacks a country for `source`: false once a lookup
-    /// has landed, or once the node has moved to another address.
-    pub fn country_owed(&self, id: i64, source: &str) -> Result<bool> {
-        let owed = self
-            .current()
-            .query_row(
-                "SELECT country = '' FROM node WHERE id=?1 AND country_ip=?2",
-                params![id, source],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(owed.unwrap_or(false))
-    }
-
-    /// Records the country a lookup returned, unless the node moved to another
-    /// address while the lookup was outstanding. This is the same rule
-    /// `save_facts` encodes in its `CASE`: the country belongs to the address it
-    /// was asked about, so a late answer for an address the node has left is not
-    /// an answer about the node. Kept apart from the panel's own writes:
-    /// `update_node` never touches this column.
-    pub fn set_country(&self, id: i64, cc: &str, source: &str) -> Result<()> {
-        self.conn()
-            .execute("UPDATE node SET country=?2 WHERE id=?1 AND country_ip=?3", params![id, cc, source])?;
-        Ok(())
-    }
-}
-
-impl Db {
-    /// Records where the hub saw a node over the address family its session is
-    /// not in. Kept apart from `save_facts`, which an agent's hello rewrites: the
-    /// two arrive on different connections, in no fixed order.
-    pub fn set_ip_other(&self, id: i64, ip: &str) -> Result<()> {
-        // Unchanged is not written: a reconnecting agent, or a token holder
-        // repeating the request, would otherwise cost a write transaction each.
-        self.conn().execute("UPDATE node SET ip_other=?2 WHERE id=?1 AND ip_other<>?2", params![id, ip])?;
-        Ok(())
-    }
 }
 
 impl Db {
@@ -1562,11 +800,4 @@ impl Db {
         }
         self.write_entry_preference(user, &super::external::internal_entry_key(id), hidden, name)
     }
-}
-
-fn next_user_reset_date(today: chrono::NaiveDate, reset_day: u32) -> Option<chrono::NaiveDate> {
-    if reset_day == 0 {
-        return None;
-    }
-    (1..=32).map(|days| today + chrono::Days::new(days)).find(|date| period_start(*date, reset_day) == *date)
 }

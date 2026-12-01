@@ -662,7 +662,7 @@ where
         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
         // Always reconcile before reports arrive, including after an offline
         // credential or authorization change.
-        if !crate::blocking::in_place(|| crate::api::sync_node_config_on_connect(&app, node_id)) {
+        if !crate::blocking::in_place(|| crate::config_sync::sync_node_config_on_connect(&app, node_id)) {
             debug!("node {node_id}: current sing-box config will need another sync attempt");
         }
         loop {
@@ -989,7 +989,7 @@ fn dispatch(
                         && session.expiry_retry_after.is_none_or(|until| arrival.tick >= until)
                     {
                         let users = session.expiry_users_pending.clone();
-                        match crate::api::sync_node_config_for_expired_user(app, node_id) {
+                        match crate::config_sync::sync_node_config_for_expired_user(app, node_id) {
                             Ok(command_id) => {
                                 info!(
                                     "node {node_id}: removing expired user access after traffic was observed"
@@ -1464,6 +1464,14 @@ pub fn push_ping_tasks(app: &App, only: Option<i64>) {
     }
 }
 
+fn held_readings(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> {
+    let mut held = crate::db::lock(&app.readings);
+    if app.db.batch_lost() {
+        held.values_mut().for_each(|reading| reading.booked = false);
+    }
+    held
+}
+
 #[cfg(test)]
 mod tests {
     struct BrokenSocket {
@@ -1798,6 +1806,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        app.db.save_component_choices(id, &crate::db::InstallChoices { singbox: true }).unwrap();
         let mut session = Session { tag: 1, greeted: true, ..Session::default() };
         let snapshot = |uplink| {
             json!({
@@ -2657,12 +2666,4 @@ mod tests {
         // Unknown methods are ignored.
         assert!(send(&app, id, &mut session, 0, r#"{"method":"whatever"}"#).is_ok());
     }
-}
-
-fn held_readings(app: &App) -> std::sync::MutexGuard<'_, HashMap<i64, Reading>> {
-    let mut held = crate::db::lock(&app.readings);
-    if app.db.batch_lost() {
-        held.values_mut().for_each(|reading| reading.booked = false);
-    }
-    held
 }

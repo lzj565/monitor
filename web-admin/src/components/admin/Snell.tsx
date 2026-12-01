@@ -60,7 +60,7 @@ export function SnellForm({ proxy, nodes, onClose, onSaved, onBack, embedded, on
       </select></label>
       <label className="block">Snell PSK
         <Input type="text" autoComplete="off" spellCheck={false} value={psk} onChange={e => setPsk(e.target.value)} />
-        <span className="text-sm text-muted-foreground">留空时使用节点的共享 PSK。</span>
+        <span className="text-sm text-muted-foreground">{proxy ? "留空时保留当前 PSK。" : "留空时自动生成独立 PSK。"}</span>
       </label>
       <ProxyAddressField selectedNode={selectedNode} addressType={addressType} address={address} changeAddressType={setAddressType} setCustomAddress={setCustomAddress} />
       <label className="block">TCP 端口<Input required type="number" min={1} max={65535} value={port} onChange={e => setPort(Number(e.target.value))} /></label>

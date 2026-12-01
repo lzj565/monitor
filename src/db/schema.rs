@@ -289,7 +289,7 @@ CREATE TABLE IF NOT EXISTS proxy_node_traffic (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-pub(super) const SCHEMA_VERSION: i64 = 33;
+pub(super) const SCHEMA_VERSION: i64 = 34;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -694,13 +694,57 @@ pub(super) fn migrate(conn: &Connection, from: i64) -> Result<()> {
             (SELECT 'proxy:' || id FROM proxies WHERE protocol = 'mieru');
             DELETE FROM proxies WHERE protocol = 'mieru';
             INSERT OR IGNORE INTO setting(key,value)
-            SELECT DISTINCT 'singbox_managed_node_' || node_id,'1' FROM proxies WHERE protocol='vless';",
+            SELECT DISTINCT 'singbox_managed_node_' || node_id,'1' FROM proxies WHERE protocol IN ('vless','hysteria2','snell');",
         )?;
     }
     if from < 33 {
         add_column(&tx, "node", "traffic_reset_time INTEGER NOT NULL DEFAULT 0")?;
         add_column(&tx, "node", "billing_timezone TEXT NOT NULL DEFAULT ''")?;
         add_column(&tx, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")?;
+    }
+    if from < 34 && columns_of(&tx, "proxies")?.contains("protocol") {
+        let mut stmt = tx.prepare(
+            "SELECT id,node_id,protocol,enabled,config FROM proxies
+             WHERE protocol IN ('snell','hysteria2') ORDER BY node_id,id",
+        )?;
+        let proxies = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for group in proxies.chunk_by(|a, b| a.1 == b.1) {
+            let psk = group
+                .iter()
+                .filter(|row| row.2 == "hysteria2" && row.3)
+                .filter_map(|row| {
+                    let config: serde_json::Value = serde_json::from_str(&row.4).ok()?;
+                    config["hysteria2"]["obfs_password"]
+                        .as_str()
+                        .filter(|password| !password.trim().is_empty())
+                        .map(str::to_owned)
+                })
+                .next()
+                .unwrap_or_else(|| "862314".into());
+            for row in group.iter().filter(|row| row.2 == "snell") {
+                let mut config: serde_json::Value = serde_json::from_str(&row.4)?;
+                if crate::proxy::snell_psk(&config).is_err() {
+                    if !config["snell"].is_object() {
+                        config = serde_json::json!({"snell": {}});
+                    }
+                    config["snell"]["psk_override"] = psk.clone().into();
+                    tx.execute(
+                        "UPDATE proxies SET config=?1 WHERE id=?2",
+                        params![config.to_string(), row.0],
+                    )?;
+                }
+            }
+        }
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;

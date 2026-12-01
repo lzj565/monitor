@@ -1,4 +1,5 @@
 use super::*;
+use crate::config_sync::{sync_generated_nodes, sync_node_config_on_connect};
 use crate::db::Span;
 // Sessions remain hashed; only node tokens are stored in the clear.
 use crate::auth::sha256;
@@ -2153,11 +2154,16 @@ async fn deleting_last_vless_still_clears_singbox() {
         .create_node(&crate::db::Node { name: "mixed".into(), ..Default::default() }, "mixed-test")
         .unwrap();
     let vless=app.db.create_proxy(node,&crate::db::ProxyDraft{name:"vless".into(),include_node_name:false,protocol:"vless".into(),address_type:"domain".into(),address:"proxy.example.com".into(),port:24060,enabled:true,flow:None,config:json!({"reality":{"enabled":true,"server_name":"example.com","server_port":443,"private_key":"A".repeat(43),"public_key":"B".repeat(43),"short_id":"abcd"}})}).unwrap().unwrap();
+    app.db.save_component_choices(node, &crate::db::InstallChoices { singbox: true }).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     app.agents.write().unwrap().insert(node, crate::agent_ws::Agent::new(1, tx));
     assert_eq!(sync_generated_nodes(&app, vec![node]).queued.len(), 1);
-    rx.try_recv().unwrap();
+    let sent: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
     app.db.delete_proxy(vless).unwrap();
+    let report = sync_generated_nodes(&app, vec![node]);
+    assert_eq!(report.pending.len(), 1);
+    assert!(rx.try_recv().is_err());
+    assert!(app.commands.complete(sent["id"].as_str().unwrap(), node, 1, Ok(json!({}))));
     let report = sync_generated_nodes(&app, vec![node]);
     assert_eq!(report.queued.len(), 1);
     let command: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
@@ -2251,6 +2257,7 @@ async fn manual_uuid_updates_exports_and_online_offline_sync() {
             .put_authorization(user, proxy, &crate::db::AuthorizationDraft { enabled: true, auth: None })
             .unwrap()
             .unwrap();
+        app.db.save_component_choices(id, &crate::db::InstallChoices { singbox: true }).unwrap();
         nodes.push(id);
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -2575,7 +2582,8 @@ fn snell_shared_psk_survives_edit_and_is_exported_only_when_authorized() {
     .unwrap();
     let id = app.db.create_proxy(node, &draft).unwrap().unwrap();
     let first = app.db.proxy(id).unwrap().unwrap();
-    let psk = "862314";
+    let psk = crate::proxy::snell_psk(&first.config).unwrap();
+    assert_eq!(psk.len(), 64);
     app.db.update_proxy(id, None, &draft).unwrap().unwrap();
     assert_eq!(first.config, app.db.proxy(id).unwrap().unwrap().config);
     let generated = crate::proxy::generate_config(&app.db, node, Utc::now().timestamp()).unwrap();
@@ -2620,5 +2628,5 @@ fn snell_shared_psk_survives_edit_and_is_exported_only_when_authorized() {
     hy2.config["hysteria2"]["obfs_password"] = json!("");
     app.db.update_proxy(hy2_id, None, &hy2).unwrap().unwrap();
     let config = crate::proxy::generate_config(&app.db, node, Utc::now().timestamp()).unwrap();
-    assert_eq!(config["inbounds"][0]["psk"], "862314");
+    assert_eq!(config["inbounds"][0]["psk"], "custom-psk");
 }

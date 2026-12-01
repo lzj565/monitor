@@ -1,17 +1,15 @@
+import { NodeSelectionList } from "@/components/resources/NodeSelectionList"
 import { useCallback, useEffect, useState } from "react"
 import { createPortal } from "react-dom"
-import { Pencil, Trash2, Upload } from "lucide-react"
+import { Pencil, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { api } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Card } from "@/components/ui/card"
-import { Skeleton } from "@/components/ui/skeleton"
-import { AdminSearchInput, StatusFilter } from "@/components/AdminShared"
 import { ProxyProtocolBadge, TooltipText } from "@/components/ProxyBadges"
 import { Switch } from "@/components/ui/switch"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Table, TableBody, TableHead, TableHeader, TableCell, TableRow } from "@/components/ui/table"
+import { TableCell, TableRow } from "@/components/ui/table"
 
 export type ExternalProxy = { id: number; name: string; protocol: string; address: string | null; port: number | null; enabled: boolean }
 type Config = Record<string, unknown>
@@ -85,10 +83,13 @@ export function ExternalProxyRow({ proxy }: { proxy: ExternalProxy }) {
   }
   return (
     <TableRow className="h-14">
+      <TableCell />
+      <TableCell className="px-3 text-sm text-muted-foreground">外部</TableCell>
       <TableCell className="px-3 font-medium"><TooltipText text={proxy.name} className="max-w-64" /></TableCell>
       <TableCell className="px-3"><ProxyProtocolBadge protocol={proxy.protocol} label={proxy.protocol} /></TableCell>
       <TableCell className="px-3"><TooltipText text={proxy.address ?? "—"} className="max-w-48 text-sm" /></TableCell>
       <TableCell className="tnum px-3 text-sm">{proxy.port ?? "—"}</TableCell>
+      <TableCell className="px-3 text-sm text-muted-foreground">—</TableCell>
       <TableCell className="px-3 text-center">
         <Switch checked={proxy.enabled} disabled={busy} aria-label={`${proxy.enabled ? "停用" : "启用"}外部代理 ${proxy.name}`} onCheckedChange={enabled => void mutate(false, enabled)} />
       </TableCell>
@@ -114,7 +115,6 @@ export function ExternalAuthorization({ userId, onState, saveButtonContainer }: 
   const [loaded, setLoaded] = useState(false)
   const [accessError, setAccessError] = useState("")
   const [saving, setSaving] = useState(false)
-  const [query, setQuery] = useState("")
   const loadAccess = useCallback(() => {
     void api<{ ids: number[] }>(`/users/${userId}/external-proxies`).then(r => { setSelected(new Set(r.ids)); setBaseline(JSON.stringify([...r.ids].sort((a,b) => a-b))); setLoaded(true); setAccessError("") }).catch((e: Error) => setAccessError(e.message))
   }, [userId])
@@ -126,81 +126,28 @@ export function ExternalAuthorization({ userId, onState, saveButtonContainer }: 
     catch (e) { toast.error((e as Error).message) }
     finally { setSaving(false) }
   }
-  return <section className="mt-4 space-y-3 rounded-md border p-4" aria-label="外部代理授权"><h3 className="text-sm font-semibold">外部代理授权 · 独立保存</h3><p className="text-xs text-muted-foreground">仅进入 Mihomo 订阅，共用导入凭据，不采集统计。撤销授权不会让已复制的凭据失效。自动授权新增代理不包含外部导入。</p>
-    {(error || accessError) && <p role="alert" className="text-sm text-destructive">{error || accessError}<Button type="button" variant="link" onClick={() => { void reload(); loadAccess() }}>重试</Button></p>}
-    <Input aria-label="搜索外部代理授权" placeholder="搜索外部代理名称或地址" value={query} onChange={e => setQuery(e.target.value)} />
-    <div className="flex gap-2"><Button type="button" variant="outline" disabled={!loaded || saving || loading} onClick={() => setSelected(new Set(items.map(p => p.id)))}>全选入口</Button><Button type="button" variant="outline" disabled={!loaded || saving || loading} onClick={() => setSelected(new Set())}>清空选择</Button></div>
-    <div className="space-y-2">{items.filter(p => `${p.name} ${p.address}`.toLowerCase().includes(query.trim().toLowerCase())).map(p => <label key={p.id} className="flex items-center gap-3 text-sm"><input type="checkbox" checked={selected.has(p.id)} disabled={!loaded || saving || loading} onChange={e => setSelected(current => { const next = new Set(current); if (e.target.checked) next.add(p.id); else next.delete(p.id); return next })} /><span className="min-w-0 break-all">{p.name} · {p.protocol} · {p.address}:{p.port}{!p.enabled && "（已停用）"}</span></label>)}</div>
-    {!loading && !items.length && !error && <p className="text-sm text-muted-foreground">尚无外部代理，请先在“代理”页面导入。</p>}
-    <Button type="button" variant="ghost" disabled={saving || loading} onClick={loadAccess}>重新读取授权</Button>
+  return <>
+    <NodeSelectionList entries={items} selected={selected} onChange={setSelected} disabled={!loaded || saving}
+      loading={loading || (!loaded && !accessError)} error={error || accessError}
+      onRetry={() => { void reload(); loadAccess() }}
+      options={<p className="shrink-0 text-xs text-muted-foreground">外部节点仅进入 Mihomo 订阅。撤销授权不会使已复制的凭据失效。</p>} />
     {saveButtonContainer && createPortal(
-      <Button type="button" disabled={saving || !loaded || loading || !!error || !!accessError} onClick={() => void save()}>{saving ? "保存中…" : `保存外部授权（${selected.size}）`}</Button>,
+      <Button type="button" disabled={saving || !loaded || loading || !!error || !!accessError} onClick={() => void save()}>{saving ? "保存中…" : `保存外部授权`}</Button>,
       saveButtonContainer,
     )}
-  </section>
+  </>
 }
 
 export function ExternalAuthorizedSummary({ userId }: { userId: number }) {
   const [items, setItems] = useState<ExternalProxy[]>([])
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
+  const [retry, setRetry] = useState(0)
   useEffect(() => {
     let active = true
     const load = () => { void Promise.all([api<{ items: ExternalProxy[] }>("/external-proxies"), api<{ ids: number[] }>(`/users/${userId}/external-proxies`)]).then(([all, access]) => { if (active) { setItems(all.items.filter(p => access.ids.includes(p.id))); setError("") } }).catch((e: Error) => { if (active) setError(e.message) }).finally(() => { if (active) setLoading(false) }) }
     load(); window.addEventListener("external-proxies-changed", load); window.addEventListener("external-authorizations-changed", load)
     return () => { active = false; window.removeEventListener("external-proxies-changed", load); window.removeEventListener("external-authorizations-changed", load) }
-  }, [userId])
-  return <div className="space-y-2 border-t p-4"><h4 className="text-sm font-medium">外部代理授权（{items.length}）</h4>{loading ? <p className="text-xs text-muted-foreground">读取中…</p> : error ? <p role="alert" className="text-sm text-destructive">{error}</p> : items.length ? items.map(p => <p key={p.id} className="break-all text-sm">{p.name} · {p.protocol} · {p.address}:{p.port}{!p.enabled && "（已停用）"}</p>) : <p className="text-xs text-muted-foreground">没有外部授权</p>}</div>
-}
-
-export function ExternalProxiesPage() {
-  const { items, loading, error, reload } = useExternalProxies()
-  const [query, setQuery] = useState("")
-  const [status, setStatus] = useState("all")
-  const [importing, setImporting] = useState(false)
-  const needle = query.trim().toLowerCase()
-  const visible = items.filter(proxy =>
-    `${proxy.name} ${proxy.protocol} ${proxy.address ?? ""}`.toLowerCase().includes(needle) &&
-    (status === "all" || proxy.enabled === (status === "enabled")),
-  )
-
-  return (
-    <div className="space-y-4">
-      <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap" aria-label="外部代理筛选与操作">
-        <AdminSearchInput className="min-w-40 flex-1 basis-40" value={query} onChange={setQuery} placeholder="搜索名称、协议或地址" />
-        <StatusFilter value={status} onChange={setStatus} labels={[["all", "全部状态"], ["enabled", "已启用"], ["disabled", "已停用"]]} />
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          <Button onClick={() => setImporting(true)}><Upload />导入外部代理</Button>
-        </div>
-      </div>
-      <Card className="overflow-x-auto p-0">
-        <Table className="min-w-max table-auto">
-          <TableHeader className="bg-muted/50">
-            <TableRow>
-              <TableHead className="px-3">名称</TableHead>
-              <TableHead className="px-3">类型</TableHead>
-              <TableHead className="px-3">地址</TableHead>
-              <TableHead className="px-3">端口</TableHead>
-              <TableHead className="px-3 text-center">状态</TableHead>
-              <TableHead className="px-3 text-right">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {visible.map(proxy => <ExternalProxyRow key={proxy.id} proxy={proxy} />)}
-            {!loading && !error && !visible.length && (
-              <TableRow><TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
-                {items.length ? "没有匹配的外部代理" : "还没有外部代理，点击导入外部代理"}
-              </TableCell></TableRow>
-            )}
-            {loading && <TableRow><TableCell colSpan={6} className="p-4"><Skeleton className="h-10 w-full" /></TableCell></TableRow>}
-            {error && <TableRow><TableCell colSpan={6} className="py-8 text-center text-sm text-destructive">
-              <div role="alert">加载外部代理失败：{error}</div>
-              <Button variant="outline" size="sm" className="mt-3" onClick={() => void reload()}>重试</Button>
-            </TableCell></TableRow>}
-          </TableBody>
-        </Table>
-      </Card>
-      {importing && <ExternalImportDialog onClose={() => setImporting(false)} />}
-    </div>
-  )
+  }, [userId, retry])
+  return <div className="space-y-2 border-t p-4"><h4 className="text-sm font-medium">外部代理授权（{items.length}）</h4>{loading ? <p className="text-xs text-muted-foreground">读取中…</p> : error ? <p role="alert" className="text-sm text-destructive">{error}<Button type="button" variant="link" onClick={() => setRetry(attempt => attempt + 1)}>重试</Button></p> : items.length ? items.map(p => <p key={p.id} className="break-all text-sm">{p.name} · {p.protocol} · {p.address}:{p.port}{!p.enabled && "（已停用）"}</p>) : <p className="text-xs text-muted-foreground">没有外部授权</p>}</div>
 }

@@ -3,8 +3,11 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { getComponents, saveComponents, sameInstall, type InstallChoices, type ComponentProfile } from "@/lib/node-components"
+import { api } from "@/lib/api"
 import { OptionRow } from "./Shared"
 const labels = { singbox: "sing-box" }
+const syncLabels = { unmanaged: "", disabled: "已暂停", offline: "离线，等待同步", pending: "等待应用", applied: "已应用", failed: "应用失败" }
+type SyncStatus = { status: keyof typeof syncLabels; versions: { last_error: string | null } }
 export function NodeComponents({ nodeId, onReady }: { nodeId: number; onReady: (ready: boolean) => void }) {
   const [storedProfile, setProfile] = useState<ComponentProfile | null>(null)
   const [loadedNodeId, setLoadedNodeId] = useState<number | null>(null)
@@ -23,6 +26,24 @@ export function NodeComponents({ nodeId, onReady }: { nodeId: number; onReady: (
     return () => controller.abort()
   }, [nodeId, reload, onReady])
   useEffect(() => { onReady(profile !== null && !dirty && !busy && !error) }, [profile, dirty, busy, error, onReady])
+  const [sync, setSync] = useState<{ nodeId: number; value: SyncStatus } | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const value = await api<SyncStatus>(`/nodes/${nodeId}/singbox/config/status`, { signal: controller.signal, cache: "no-store" })
+        if (!controller.signal.aborted) setSync({ nodeId, value })
+      } catch {
+        if (!controller.signal.aborted) setSync(null)
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(refresh, 5000)
+      }
+    }
+    void refresh()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [nodeId, profile?.install.singbox])
+  const syncStatus = sync?.nodeId === nodeId ? sync.value : null
   function change(key: "singbox", enabled: boolean) { onReady(false); setChoices((previous) => ({ ...previous, [key]: enabled })) }
   async function save() {
     if (!profile || busy) return
@@ -35,6 +56,7 @@ export function NodeComponents({ nodeId, onReady }: { nodeId: number; onReady: (
   const lastChecked = profile ? Math.max(0, ...profile.components.map((c) => c.checked_at ?? 0)) : 0
   return <div className="space-y-3">
     {(["singbox"] as const).map((key) => <OptionRow key={key} title={`安装 ${labels[key]}`} hint="关闭后卸载托管组件，配置保留"><Switch aria-label={`安装 ${labels[key]}`} checked={choices[key]} disabled={!profile || busy} onCheckedChange={(on) => change(key, on)} /></OptionRow>)}
+    {syncStatus && syncLabels[syncStatus.status] && <p className="text-xs text-muted-foreground">配置同步 · {syncLabels[syncStatus.status]}{syncStatus.versions.last_error && `（${syncStatus.versions.last_error}）`}</p>}
     {error && <div role="alert" className="flex min-w-0 items-center gap-2 text-sm text-destructive"><span className="min-w-0 truncate" title={error}>{error}</span><Button size="sm" variant="outline" disabled={busy} onClick={() => { setProfile(null); setError(""); setReload((n) => n + 1) }}>重新读取</Button></div>}
     {!profile && !error && <p className="text-xs text-muted-foreground">正在读取安装选项…</p>}
     <div className="flex items-center justify-between gap-2"><span className="text-xs text-muted-foreground">{dirty ? "选项尚未保存" : profile && !error ? "已保存的安装选项" : ""}</span><Button type="button" size="sm" variant="outline" disabled={!profile || !dirty || busy} onClick={() => void save()}>{busy ? "保存中…" : "保存安装选项"}</Button></div>

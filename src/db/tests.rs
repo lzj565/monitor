@@ -2932,3 +2932,57 @@ fn v33_preserves_node_traffic_and_defaults_billing_fields() {
     assert_eq!(node.traffic_limit, 1_234);
     assert_eq!(db.stored_traffic(id).total_rx, 4321);
 }
+
+#[test]
+fn snell_migration_preserves_effective_keys() {
+    let source = Scratch::new();
+    let db = Db::open(&source.0).unwrap();
+    let node =
+        db.create_node(&Node { name: "snell migration".into(), ..Default::default() }, "snell").unwrap();
+    let mut draft = ProxyDraft {
+        name: "snell".into(),
+        include_node_name: false,
+        protocol: "snell".into(),
+        address_type: "domain".into(),
+        address: "example.com".into(),
+        port: 24060,
+        enabled: true,
+        flow: None,
+        config: serde_json::json!({}),
+    };
+    let inherited = db.create_proxy(node, &draft).unwrap().unwrap();
+    draft.name = "custom".into();
+    draft.port += 1;
+    let custom = db.create_proxy(node, &draft).unwrap().unwrap();
+    let custom_config = db.proxy(custom).unwrap().unwrap().config;
+    let inherited_config = db.proxy(inherited).unwrap().unwrap().config;
+    assert_ne!(inherited_config, custom_config);
+    let conn = db.conn();
+    conn.execute(
+        "UPDATE proxies SET config=?1 WHERE id=?2",
+        params![r#"{"snell":{"version":5}}"#, inherited],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO proxies(node_id,name,protocol,address_type,address,port,enabled,config,created_at,updated_at)
+         VALUES (?1,'hy2','hysteria2','domain','example.com',24062,1,?2,0,0)",
+        params![node, serde_json::json!({"hysteria2":{"obfs_password":"legacy-key"}}).to_string()],
+    ).unwrap();
+    conn.execute_batch("PRAGMA user_version=33;").unwrap();
+    drop(conn);
+    let backup = Scratch::new();
+    let path = &backup.0;
+    db.backup_into(path).unwrap();
+    migrate(&db.conn(), 33).unwrap();
+    let restored = Db::open(":memory:").unwrap();
+    restored.check_backup(path).unwrap();
+    restored.restore_from(path).unwrap();
+    assert_eq!(
+        restored.proxy(inherited).unwrap().unwrap().config,
+        db.proxy(inherited).unwrap().unwrap().config
+    );
+    let migrated = db.proxy(inherited).unwrap().unwrap().config;
+    assert_eq!(crate::proxy::snell_psk(&migrated).unwrap(), "legacy-key");
+    assert_eq!(crate::proxy::snell_version(&migrated), 5);
+    assert_eq!(db.proxy(custom).unwrap().unwrap().config, custom_config);
+}

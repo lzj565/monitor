@@ -1,6 +1,8 @@
 /// <reference types="node" />
 import { normalizeUserUuid } from "./user-uuid.ts"
 import assert from "node:assert/strict"
+import { matchesExternalProxy, proxyTypeFilter } from "./proxy-list.ts"
+import { normaliseRoute } from "./admin-route.ts"
 import { formatTrafficBytes, trafficUsage } from "./traffic-usage.ts"
 import { parseResetDay, parseUserLimits } from "./user-limits.ts"
 
@@ -11,6 +13,20 @@ import { formatSni, parseDestination, parseSni } from "./sni.ts"
 import { groupProxiesByNode, proxyGroupSelection, subscriptionSearchMatches, toggleProxyGroup } from "./subscription.ts"
 import type { Node } from "./api.ts"
 import type { Proxy } from "./resources.ts"
+
+assert.deepEqual(normaliseRoute("/admin/subscriptions", ""), { path: "/admin/users", search: "" })
+assert.deepEqual(normaliseRoute("/admin/subscriptions/", "?user_id=12"), { path: "/admin/users", search: "?user_id=12" })
+
+assert.deepEqual(normaliseRoute("/admin/external-proxies/", "?from=menu"), { path: "/admin/proxies", search: "?from=menu&type=external" })
+assert.deepEqual(normaliseRoute("/admin/proxies", "?type=external"), { path: "/admin/proxies", search: "?type=external" })
+assert.equal(proxyTypeFilter("?type=external"), "external")
+const external = { name: "Example", protocol: "trojan", address: "example.test", port: 443, enabled: true }
+const proxyFilters = { query: "example.test", node: "all", status: "enabled", type: "all" as const }
+assert.equal(matchesExternalProxy(external, proxyFilters), true)
+assert.equal(matchesExternalProxy(external, { ...proxyFilters, node: "12" }), false)
+assert.equal(matchesExternalProxy(external, { ...proxyFilters, type: "snell" }), false)
+assert.equal(matchesExternalProxy(external, { ...proxyFilters, status: "disabled" }), false)
+assert.equal(matchesExternalProxy(external, { ...proxyFilters, type: "external", query: "外部" }), true)
 
 const pair = generateRealityKeyPair()
 assert.match(pair.privateKey, /^[A-Za-z0-9_-]{43}$/)

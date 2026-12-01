@@ -2,9 +2,10 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     # Prose changes nothing a compiler or linter can check.
     paths-ignore: ["**.md", "LICENSE"]
+  workflow_call:
   pull_request:
     paths-ignore: ["**.md", "LICENSE"]
 
@@ -65,6 +66,31 @@ jobs:
           printf '%s  agent\n' "$SHA" | sha256sum -c -
           chmod +x agent
       - run: scripts/e2e.sh target/debug/monitor-hub ./agent
+
+      - name: Resolve current Agent dev commit
+        id: agent-dev
+        run: |
+          sha=$(git ls-remote https://github.com/lzj565/agent.git refs/heads/dev | cut -f1)
+          test "${#sha}" -eq 40
+          echo "Agent dev commit $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: lzj565/agent
+          ref: ${{ steps.agent-dev.outputs.sha }}
+          path: agent-dev
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path agent-dev/Cargo.toml
+      - run: cargo build --locked --manifest-path agent-dev/Cargo.toml
+      - run: scripts/e2e.sh target/debug/monitor-hub agent-dev/target/debug/monitor-agent
+      - name: Test component inventory and installer profile with current Agent
+        run: |
+          docker run --rm \
+            -v "$PWD/target/debug/monitor-hub:/tmp/monitor-hub:ro" \
+            -v "$PWD/agent-dev/target/debug/monitor-agent:/tmp/monitor-agent:ro" \
+            -v "$PWD/install.sh:/tmp/install.sh:ro" \
+            -v "$PWD/scripts/e2e-components.py:/tmp/e2e-components.py:ro" \
+            ubuntu:24.04 sh -ec 'apt-get update -qq; apt-get install -y -qq python3 python3-grpcio curl ca-certificates; touch /tmp/components-disposable; python3 /tmp/e2e-components.py'
 
   sing-box:
     runs-on: ubuntu-latest

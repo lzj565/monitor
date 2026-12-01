@@ -1,35 +1,9 @@
 use super::*;
+use crate::config_sync::{
+    enqueue_generated_config_id, managed, reconcile, sync_generated_nodes, EnqueueFailure, SyncReport,
+};
 
 pub(super) const MAX_COMMAND_CONFIG: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct QueuedNodeSync {
-    pub(super) core: &'static str,
-    pub(super) node_id: i64,
-    pub(super) command_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct NeedsNodeSync {
-    pub(super) core: &'static str,
-    pub(super) node_id: i64,
-    pub(super) reason: &'static str,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub(super) struct SyncReport {
-    pub(super) queued: Vec<QueuedNodeSync>,
-    pub(super) pending: Vec<NeedsNodeSync>,
-    pub(super) needs_sync: Vec<NeedsNodeSync>,
-}
-
-#[derive(Debug)]
-pub(super) enum EnqueueFailure {
-    TooLarge,
-    Offline,
-    QueueFull,
-    Unavailable,
-}
 
 pub(super) fn with_sync<T: Serialize>(value: &T, sync: &SyncReport) -> Value {
     let mut value = serde_json::to_value(value).unwrap_or_else(|_| json!({}));
@@ -78,6 +52,10 @@ pub async fn create_command(
             Ok(Some(_)) => {}
             Ok(None) => return no_such_node(),
             Err(error) => return fail(error),
+        }
+
+        if body.method == "singbox.config.apply" && managed(&app, node_id) {
+            return bad("托管节点请使用生成配置的应用接口");
         }
 
         // Keep the read guard until the reservation and try_send are complete. A
@@ -768,50 +746,14 @@ pub(super) fn generated_node_config(app: &Shared, node_id: i64) -> Result<Value,
     })
 }
 
-pub(super) fn sync_generated_nodes(app: &Shared, node_ids: Vec<i64>) -> SyncReport {
-    let mut report = SyncReport::default();
-    let node_ids = node_ids.into_iter().collect::<std::collections::BTreeSet<_>>();
-    for node_id in node_ids {
-        let has_singbox_proxy = app
-            .db
-            .proxies_for_node(node_id)
-            .is_ok_and(|p| p.iter().any(|p| matches!(p.protocol.as_str(), "vless" | "hysteria2" | "snell")));
-        if has_singbox_proxy {
-            if let Err(e) = app.db.set(&format!("singbox_managed_node_{node_id}"), "1") {
-                tracing::warn!("cannot record sing-box ownership: {e:#}");
-            }
+pub async fn config_sync_status(_: ApiAdmin, State(app): State<Shared>, Path(id): Path<i64>) -> Response {
+    crate::blocking::response(move || {
+        if let Err(response) = api_node_exists(&app, id) {
+            return response;
         }
-        match generated_node_config(app, node_id) {
-            Ok(config) => {
-                match enqueue_generated_config_id(app, node_id, "singbox.config.apply", config.to_string()) {
-                    Ok(command_id) => {
-                        report.queued.push(QueuedNodeSync { core: "singbox", node_id, command_id })
-                    }
-                    Err(error) => report.needs_sync.push(NeedsNodeSync {
-                        core: "singbox",
-                        node_id,
-                        reason: error.as_str(),
-                    }),
-                }
-            }
-            Err(_) => {
-                report.needs_sync.push(NeedsNodeSync { core: "singbox", node_id, reason: "config_error" })
-            }
-        }
-    }
-    report
-}
-
-pub(crate) fn sync_node_config_on_connect(app: &Shared, node_id: i64) -> bool {
-    let Ok(config) = generated_node_config(app, node_id) else { return false };
-    enqueue_generated_config(app, node_id, "singbox.config.apply", config.to_string()).status().is_success()
-}
-
-pub(crate) fn sync_node_config_for_expired_user(app: &App, node_id: i64) -> Result<String, &'static str> {
-    let config =
-        proxy::generate_config(&app.db, node_id, Utc::now().timestamp()).map_err(|_| "config_error")?;
-    enqueue_generated_config_id(app, node_id, "singbox.config.apply", config.to_string())
-        .map_err(|error| error.as_str())
+        Json(crate::config_sync::status(&app, id)).into_response()
+    })
+    .await
 }
 
 pub async fn preview_singbox_config(
@@ -855,47 +797,6 @@ pub(super) fn enqueue_generated_config(
     }
 }
 
-impl EnqueueFailure {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::TooLarge => "config_too_large",
-            Self::Offline => "offline",
-            Self::QueueFull => "queue_full",
-            Self::Unavailable => "agent_unavailable",
-        }
-    }
-}
-
-pub(super) fn enqueue_generated_config_id(
-    app: &App,
-    node_id: i64,
-    method: &str,
-    content: String,
-) -> Result<String, EnqueueFailure> {
-    if content.len() > proxy::MAX_GENERATED_CONFIG {
-        return Err(EnqueueFailure::TooLarge);
-    }
-    let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
-    let Some(agent) = agents.get(&node_id) else { return Err(EnqueueFailure::Offline) };
-    let session = agent.session;
-    let id =
-        app.commands.start(node_id, session, method).map_err(|StartError::Full| EnqueueFailure::QueueFull)?;
-    let message = json!({
-        "type": "command",
-        "id": id,
-        "action": method,
-        "params": {"content": content},
-    })
-    .to_string();
-    match agent.tx.try_send(message) {
-        Ok(()) => Ok(id),
-        Err(_) => {
-            app.commands.cancel(&id, node_id, session);
-            Err(EnqueueFailure::Unavailable)
-        }
-    }
-}
-
 pub async fn check_singbox_config(
     _: ApiAdmin,
     State(app): State<Shared>,
@@ -931,6 +832,16 @@ pub async fn apply_singbox_config(
                 "INVALID_REQUEST",
                 "config is generated from database state",
             );
+        }
+        if managed(&app, node_id) {
+            return match reconcile(&app, node_id, true) {
+                Ok(Some(command_id)) => {
+                    (StatusCode::ACCEPTED, Json(json!({"command_id": command_id, "status": "pending"})))
+                        .into_response()
+                }
+                Ok(None) => (StatusCode::ACCEPTED, Json(json!({"status": "pending"}))).into_response(),
+                Err(reason) => api_error(StatusCode::CONFLICT, "SINGBOX_SYNC_UNAVAILABLE", reason),
+            };
         }
         match generated_node_config(&app, node_id) {
             Ok(config) => enqueue_generated_config(&app, node_id, "singbox.config.apply", config.to_string()),

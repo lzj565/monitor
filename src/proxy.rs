@@ -317,20 +317,8 @@ impl AuthorizationRequest {
     }
 }
 
-pub(crate) fn snell_psk<'a>(config: &'a Value, proxies: &'a [crate::db::Proxy]) -> &'a str {
-    config["snell"]["psk_override"].as_str().unwrap_or_else(|| shared_snell_psk(proxies))
-}
-
-fn shared_snell_psk(proxies: &[crate::db::Proxy]) -> &str {
-    proxies
-        .iter()
-        .filter(|proxy| proxy.enabled && proxy.protocol == "hysteria2")
-        .filter_map(|proxy| {
-            let password = proxy.config["hysteria2"]["obfs_password"].as_str()?;
-            (!password.trim().is_empty()).then_some((proxy.id, password))
-        })
-        .min_by_key(|(id, _)| *id)
-        .map_or("862314", |(_, password)| password)
+pub(crate) fn snell_psk(config: &Value) -> anyhow::Result<&str> {
+    config["snell"]["psk_override"].as_str().context("missing stored Snell PSK")
 }
 
 pub(crate) fn snell_version(config: &Value) -> u64 {
@@ -350,7 +338,7 @@ pub fn generate_config(db: &Db, node_id: i64, now: i64) -> anyhow::Result<Value>
         if proxy.protocol == "snell" {
             let tag = format!("proxy-{}", proxy.id);
             let version = snell_version(&proxy.config);
-            let psk = snell_psk(&proxy.config, &proxies);
+            let psk = snell_psk(&proxy.config)?;
             let mut inbound = json!({
                 "type": "snell", "tag": tag, "listen": listen, "listen_port": proxy.port,
                 "version": version, "psk": psk

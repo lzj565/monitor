@@ -12,6 +12,9 @@ permissions:
   contents: read
 
 jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
   build:
     runs-on: ubuntu-latest
     strategy:
@@ -82,7 +85,7 @@ jobs:
           path: dist/monitor-sing-box-${{ matrix.arch }}
 
   release:
-    needs: [build, sing-box]
+    needs: [check, build, sing-box]
     runs-on: ubuntu-latest
     permissions:
       contents: write
