@@ -9,7 +9,7 @@ fi
 SOURCE_DIR=$1
 ARCH=$2
 OUTPUT=$3
-VERSION=1.14.4
+VERSION=1.14.7
 
 case "$ARCH" in
 amd64 | arm64) ;;
@@ -41,7 +41,7 @@ OUTPUT="$(cd "$OUTPUT_DIR" && pwd)/$(basename "$OUTPUT")"
 		-o "$OUTPUT" ./cmd/sing-box
 )
 
-if [ "$ARCH" = "$(go env GOARCH)" ]; then
+if [ "$(go env GOHOSTOS)" = linux ] && [ "$ARCH" = "$(go env GOHOSTARCH)" ]; then
 	VERSION_OUTPUT=$("$OUTPUT" version 2>&1) || {
 		printf '%s\n' "$VERSION_OUTPUT" >&2
 		echo "built sing-box binary did not run" >&2

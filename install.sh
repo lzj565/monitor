@@ -18,7 +18,7 @@ REGISTRATION_FILE="$CONFIG_DIR/registration.env"
 UNIT_FILE="/etc/systemd/system/monitor-agent.service"
 RC_FILE="/etc/init.d/monitor-agent"
 LOG_FILE="/var/log/monitor-agent.log"
-SING_BOX_VERSION="1.14.4"
+SING_BOX_VERSION="1.14.7"
 SING_BOX="$ROOT/sing-box"
 SING_BOX_CONFIG="$CONFIG_DIR/sb.json"
 SING_BOX_UNIT="/etc/systemd/system/sb.service"
@@ -352,7 +352,7 @@ retire_component() (
         if rc-service "$service" status >/dev/null 2>&1; then
             rc-service "$service" stop || fail "cannot stop $service"
         fi
-        if rc-update show default | grep -Eq "^[[:space:]]*$service[[:space:]]"; then
+        if rc-update show default | grep -Eq "^[[:space:]]*${service}[[:space:]]"; then
             rc-update del "$service" default || fail "cannot disable $service"
         fi
     elif [ -e "$unit" ] || [ -e "$rc" ]; then

@@ -125,6 +125,8 @@ write_agent_environment() {
 	eval "$(sed -n '/# BEGIN agent environment/,/# END agent environment/p' "$INSTALLER" | sed '1d;$d')"
 }
 fail() { echo "$*" >&2; exit 1; }
+# The extracted installer fragment reads these variables through eval.
+# shellcheck disable=SC2034
 SERVER=https://example.invalid TOKEN=test-token IFACE=eth0
 for old_port in absent '' 9123; do
 	reset_case
@@ -140,6 +142,7 @@ for old_port in absent '' 9123; do
 	grep -Fx 'MONITOR_IFACE=eth0' "$ENV_FILE" >/dev/null
 done
 for selected_port in 9001 9123; do
+	# shellcheck disable=SC2034
 	SINGBOX_OPTION=--sing-box
 	SINGBOX_API_PORT=$selected_port
 	write_agent_environment
