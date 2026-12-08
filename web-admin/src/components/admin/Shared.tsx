@@ -55,7 +55,7 @@ export const SOURCES: Record<Source, string> = {
 // push, and redrawing a tooltip per address would raise the panel's script time
 // at a hundred nodes from 66 to 128 ms a second.
 export const Addresses = memo(
-  function Addresses({ list }: { list: NonNullable<Node["addresses"]> }) {
+  function Addresses({ list, full = false }: { list: NonNullable<Node["addresses"]>; full?: boolean }) {
     if (!list.length) return <span className="text-sm text-muted-foreground">—</span>
     return (
       // As wide as the longer address, so both tooltips open from one right
@@ -74,7 +74,7 @@ export const Addresses = memo(
                 aria-label={`复制 ${address}`}
                 className="tnum group inline-flex items-center gap-1 text-sm hover:text-foreground"
               >
-                {shortAddress(address)}
+                <span className="text-start [overflow-wrap:anywhere]">{full ? address : shortAddress(address)}</span>
                 <Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
               </button>
             </TooltipTrigger>

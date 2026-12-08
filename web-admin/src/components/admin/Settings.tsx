@@ -33,8 +33,8 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
     })
 
   return (
-    <div className="space-y-4">
-      <Card className="gap-4 p-5">
+    <div className="max-w-4xl space-y-4">
+      <Card className="gap-4 p-4 sm:p-5">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="站点名称">
             <Input value={String(s.site_name ?? "")} onChange={(e) => set("site_name", e.target.value)} placeholder="Monitor" />
@@ -306,7 +306,7 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
 
   const pending = [turnOn.length && `打开 ${turnOn.length} 台`, turnOff.length && `关闭 ${turnOff.length} 台`].filter(Boolean)
   return (
-    <Card className="gap-4 p-5">
+    <Card className="gap-4 p-4 sm:p-5">
       <div>
         <h3 className="text-sm font-medium">离线通知</h3>
         <p className="mt-1 text-xs text-muted-foreground">
@@ -347,8 +347,8 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
   }
 
   return (
-    <div className="space-y-4">
-      <Card className="gap-4 p-5">
+    <div className="max-w-4xl space-y-4">
+      <Card className="gap-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-medium">通知渠道</h3>
@@ -447,7 +447,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
 
       <OfflineNodes nodes={nodes} refresh={refresh} />
 
-      <Card className="gap-4 p-5">
+      <Card className="gap-4 p-4 sm:p-5">
         <h3 className="text-sm font-medium">事件</h3>
         <div className="grid gap-4 sm:grid-cols-3">
           <Field label="离线宽限期（分钟）" hint="断开超过这么久才算离线，1–30">

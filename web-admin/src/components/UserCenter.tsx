@@ -153,9 +153,9 @@ export function UserCenter({ siteName, dark, toggleTheme, signOut, returnToAdmin
 
   return (
     <div className="min-h-svh bg-muted/25">
-      <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3">
-          <a href="/" className="font-semibold transition-opacity hover:opacity-70">{siteName || "Monitor"}</a>
+      <header className="sticky top-0 z-10 border-b bg-card">
+        <div className="mx-auto flex max-w-7xl items-center gap-1 px-4 py-2 sm:gap-3">
+          <a href="/" className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70">{siteName || "Monitor"}</a>
           <span className="text-xs text-muted-foreground">用户中心</span>
           <div className="flex-1" />
           {returnToAdmin && <Button variant="ghost" size="sm" onClick={returnToAdmin}><Shield /> 返回后台</Button>}
@@ -168,44 +168,42 @@ export function UserCenter({ siteName, dark, toggleTheme, signOut, returnToAdmin
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+      <main className="mx-auto max-w-6xl space-y-4 px-4 py-5 sm:px-6">
         {error && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-destructive/10 px-4 py-3 text-sm text-destructive"><span>加载失败：{error}</span><Button variant="outline" size="sm" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>重新加载</Button></div>}
         {!profile ? (
           error ? null : <Skeleton className="h-40 rounded-xl" />
         ) : (
-          <section className="space-y-5" aria-label="账号与流量概览">
+          <section className="space-y-3" aria-label="账号与流量概览">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="min-w-0">
-                <p className="mb-1 text-xs font-medium tracking-wider text-muted-foreground">账户概览</p>
                 <h1 className="break-all text-2xl font-semibold tracking-tight">{profile.username}</h1>
-                <p className="mt-1 text-sm text-muted-foreground">查看用量、管理订阅与节点</p>
               </div>
               <Badge variant="outline" className={`gap-2 rounded-full px-3 py-1.5 ${profile.enabled ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "border-destructive/30 bg-destructive/10 text-destructive"}`}>
                 <span className={`size-1.5 rounded-full ${profile.enabled ? "bg-emerald-500" : "bg-destructive"}`} />{profile.enabled ? "账号正常" : "已禁用"}
               </Badge>
             </div>
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-              <Card className="gap-4 p-5 shadow-sm md:col-span-2 sm:p-6">
+            <div className="grid grid-cols-2 gap-0 overflow-hidden rounded-lg border bg-card md:grid-cols-4">
+              <div className="col-span-2 flex flex-col gap-3 border-b p-4 md:border-b-0 md:border-e">
                 <div className="flex items-center justify-between text-sm"><span className="flex items-center gap-2 text-muted-foreground"><Gauge className="size-4" />流量使用</span><span className={exceeded ? "text-destructive" : "text-muted-foreground"}>{limit > 0 ? `${percentage.toFixed(1)}% 已用` : "不限流量"}</span></div>
                 <div className="flex flex-wrap items-baseline gap-2"><span className="text-3xl font-semibold tabular-nums tracking-tight">{bytes(used)}</span><span className="text-sm text-muted-foreground">{limit > 0 ? `/ ${bytes(limit)}` : "累计使用"}</span></div>
-                <div className="h-2 overflow-hidden rounded-full bg-muted" role={limit > 0 ? "progressbar" : "img"} aria-label="流量使用" aria-valuemin={limit > 0 ? 0 : undefined} aria-valuemax={limit > 0 ? 100 : undefined} aria-valuenow={limit > 0 ? Math.min(100, percentage) : undefined} aria-valuetext={`${bytes(used)} / ${limit > 0 ? bytes(limit) : "不限流量"}`}>
-                  <div className={`h-full rounded-full transition-all ${exceeded ? "bg-destructive" : "bg-sky-500"}`} style={{ width: `${Math.min(100, percentage)}%` }} />
-                </div>
+                {limit > 0 && <div className="h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label="流量使用" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, percentage)} aria-valuetext={`${bytes(used)} / ${bytes(limit)}`}>
+                  <div className={`h-full rounded-full transition-all ${exceeded ? "bg-destructive" : "bg-primary"}`} style={{ width: `${Math.min(100, percentage)}%` }} />
+                </div>}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span className="flex items-center gap-3"><span className="flex items-center gap-1"><ArrowUp className="size-3" />{bytes(profile.traffic.uplink_bytes)}</span><span className="flex items-center gap-1"><ArrowDown className="size-3" />{bytes(profile.traffic.downlink_bytes)}</span></span>
                   {limit > 0 && <span className={exceeded ? "text-destructive" : ""}>{exceeded ? `已超出 ${bytes(used - limit)}` : `剩余 ${bytes(limit - used)}`}</span>}
                 </div>
-              </Card>
-              <Card className="justify-between gap-4 p-5 shadow-sm sm:p-6">
+              </div>
+              <div className="flex min-w-0 flex-col gap-2 p-4 last:border-s">
                 <div className="flex items-center gap-2 text-sm text-muted-foreground"><RefreshCw className="size-4" />流量重置</div>
                 <div><div className="text-2xl font-semibold tracking-tight">{profile.traffic_reset_day ? `每月 ${profile.traffic_reset_day} 日` : "不自动重置"}</div><p className="mt-2 text-xs text-muted-foreground">{profile.traffic.next_reset_date ? `下次 ${profile.traffic.next_reset_date}` : "流量持续累计"}</p></div>
                 <p className="text-xs text-muted-foreground">{profile.traffic.reset_days_remaining !== null ? `距下次重置 ${profile.traffic.reset_days_remaining} 天 · 服务端日期` : "由管理员设置重置周期"}</p>
-              </Card>
-              <Card className="justify-between gap-4 p-5 shadow-sm sm:p-6">
+              </div>
+              <div className="flex min-w-0 flex-col gap-2 p-4 last:border-s">
                 <div className="flex items-center gap-2 text-sm text-muted-foreground"><CalendarDays className="size-4" />到期时间</div>
                 <div className="text-2xl font-semibold tabular-nums tracking-tight">{displayDate(profile.expires_at)}</div>
                 <p className="text-xs text-muted-foreground">{profile.expires_at === null ? "账户未设置到期日期" : "请留意账户有效期"}</p>
-              </Card>
+              </div>
             </div>
           </section>
         )}

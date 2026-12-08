@@ -537,6 +537,22 @@ type RowProps = {
 // run, so a row left as it was holds no stale ones.
 const NodeRow = memo(
   function NodeRow(p: RowProps) {
+    const actions = (
+      <>
+          <Button variant="ghost" size="icon" disabled={p.refused} onClick={() => p.events.open("install", p.id)} title="安装 Agent" aria-label="安装 Agent">
+            <Download />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("edit", p.id)} title="编辑节点" aria-label="编辑节点">
+            <Pencil />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("billing", p.id)} title="续费设置" aria-label="续费设置">
+            <CalendarClock />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={() => p.events.open("delete", p.id)} title="删除节点" aria-label="删除节点">
+            <Trash2 className="text-destructive" />
+          </Button>
+      </>
+    )
     return (
       <TableRow data-id={p.id} data-dragging={p.dragged} className={p.rowClass}>
         {/* Wraps: under the cell's default nowrap, one long name would
@@ -549,9 +565,9 @@ const NodeRow = memo(
               aria-disabled={p.searching}
               title={p.searching ? "清空搜索和筛选后可拖动排序" : undefined}
             />
-            <div className="min-w-24">
+            <div className="min-w-0">
               {/* Lines are balanced, so none ends on a character or two. */}
-              <div className="font-medium text-balance break-keep">
+              <div className="font-medium [overflow-wrap:anywhere]">
                 {nameText(p.name)}
                 {/* In the name's flow, a fixed gap after its last word.
                     Beside the block it would sit at the cell's edge
@@ -573,9 +589,17 @@ const NodeRow = memo(
               {p.group && <div className="text-xs text-balance text-muted-foreground">{p.group}</div>}
             </div>
           </div>
+          <details className="mt-1 lg:hidden">
+            <summary className="flex min-h-10 cursor-pointer items-center gap-1 text-xs text-primary">节点详情 <span aria-hidden="true">▾</span></summary>
+            <div className="grid gap-1 text-xs [overflow-wrap:anywhere]">
+              <Addresses list={p.addresses} full />
+              <span>{p.price} / {p.expires}</span>
+              <div className="flex flex-wrap [&_button]:size-11">{actions}</div>
+            </div>
+          </details>
         </TableCell>
         {/* Addresses live only here, never on the public page. */}
-        <TableCell>
+        <TableCell className="hidden lg:table-cell">
           <Addresses list={p.addresses} />
         </TableCell>
         <TableCell>
@@ -583,7 +607,7 @@ const NodeRow = memo(
               the three-character 不公开, so a lone pill sits where it
               would above that one and every row lines up. */}
           <div className="flex w-fit min-w-14 flex-col items-center gap-1">
-            <Badge variant={p.online ? "default" : "secondary"} className="font-normal">
+            <Badge variant={p.online ? "default" : "secondary"} className={p.online ? "font-normal" : "bg-destructive/10 font-medium text-destructive"}>
               {p.online ? "在线" : "离线"}
             </Badge>
             {!p.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
@@ -612,24 +636,13 @@ const NodeRow = memo(
             / {p.limit}
           </span>
         </TableCell>
-        <TableCell className="tnum text-sm">
+        <TableCell className="tnum hidden text-sm lg:table-cell">
           {p.price}
           <div className="text-xs text-muted-foreground xl:hidden">{p.expires}</div>
         </TableCell>
         <TableCell className="hidden text-sm xl:table-cell">{p.expires}</TableCell>
-        <TableCell className="text-right whitespace-nowrap">
-          <Button variant="ghost" size="icon" disabled={p.refused} onClick={() => p.events.open("install", p.id)} title="安装 Agent" aria-label="安装 Agent">
-            <Download />
-          </Button>
-          <Button variant="ghost" size="icon" onClick={() => p.events.open("edit", p.id)} title="编辑节点" aria-label="编辑节点">
-            <Pencil />
-          </Button>
-          <Button variant="ghost" size="icon" onClick={() => p.events.open("billing", p.id)} title="续费设置" aria-label="续费设置">
-            <CalendarClock />
-          </Button>
-          <Button variant="ghost" size="icon" onClick={() => p.events.open("delete", p.id)} title="删除节点" aria-label="删除节点">
-            <Trash2 className="text-destructive" />
-          </Button>
+        <TableCell className="hidden text-right whitespace-nowrap lg:table-cell">
+          {actions}
         </TableCell>
       </TableRow>
     )
@@ -786,8 +799,22 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
     }
   }
 
+  const onlineCount = nodes.filter((node) => node.online).length
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">节点</h1>
+          <div className="tnum mt-1 flex gap-3 text-sm">
+            <span className="text-primary">{onlineCount} 在线</span>
+            <span className={onlineCount === nodes.length ? "text-muted-foreground" : "text-destructive"}>{nodes.length - onlineCount} 离线</span>
+          </div>
+        </div>
+        <Button disabled={!!refusal} onClick={() => setCreating(true)}>
+          <Plus /> 添加节点
+        </Button>
+      </div>
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <div className="mr-auto flex w-full gap-2 sm:w-auto">
@@ -805,9 +832,6 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         <Button variant="outline" disabled={!!refusal} onClick={() => { reg.sync(); setRegistering(true) }}>
           <Server /> 批量添加{reg.left > 0 && ` · ${Math.ceil(reg.left / 60)} 分`}
         </Button>
-        <Button disabled={!!refusal} onClick={() => setCreating(true)}>
-          <Plus /> 添加节点
-        </Button>
       </div>
 
       <Card className="overflow-x-auto p-0">
@@ -816,7 +840,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
             {/* Percentages, or the address column swallows every spare pixel
                 and pushes status across the table. */}
             <TableRow ref={head}>
-              <TableHead className="w-[26%]" style={col(0)}>
+              <TableHead className="w-1/2 lg:w-[26%]" style={col(0)}>
                 {nodes.length > 1 ? (
                   <button
                     type="button"
@@ -834,14 +858,14 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
                   "名称"
                 )}
               </TableHead>
-              <TableHead className="w-[18%]" style={col(1)}>IP</TableHead>
+              <TableHead className="hidden w-[18%] lg:table-cell" style={col(1)}>IP</TableHead>
               <TableHead className="w-[12%]" style={col(2)}>状态</TableHead>
               <TableHead className="w-[16%]" style={col(3)}>流量</TableHead>
               {/* Below xl the expiry date moves under the price: seven
                   columns leave a 1024px window no room for names. */}
-              <TableHead className="w-[10%]" style={col(4)}>价格<span className="xl:hidden"> / 到期</span></TableHead>
+              <TableHead className="hidden w-[10%] lg:table-cell" style={col(4)}>价格<span className="xl:hidden"> / 到期</span></TableHead>
               <TableHead className="hidden w-[12%] xl:table-cell" style={col(5)}>到期</TableHead>
-              <TableHead className="text-right" style={col(6)}>操作</TableHead>
+              <TableHead className="hidden text-right lg:table-cell" style={col(6)}>操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

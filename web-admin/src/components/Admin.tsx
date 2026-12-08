@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react"
-import { Activity, ArrowUpCircle, Bell, Database, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
+import { useState } from "react"
+import { Activity, ArrowUpCircle, Bell, ChevronDown, Database, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
 import { behind, outdatedAgents, type Node } from "@/lib/api"
 import { useVersions } from "./admin/hooks"
 import { lazy, Suspense } from "react"
@@ -52,20 +52,8 @@ export function Admin({
   reloadMe: () => void
 }) {
   const { versions, reload } = useVersions()
-  // Below `md` the sections are one scrolling row about twice the width of a
-  // phone, so a page opened directly would otherwise have its button out of
-  // view. Only the row scrolls, never the window.
-  const navRef = useRef<HTMLElement>(null)
-  useEffect(() => {
-    const nav = navRef.current
-    const current = nav?.querySelector<HTMLElement>("[aria-current=page]")
-    if (!nav || !current) return
-    const row = nav.getBoundingClientRect()
-    const button = current.getBoundingClientRect()
-    if (button.left < row.left || button.right > row.right) {
-      nav.scrollLeft += button.left - row.left - (row.width - button.width) / 2
-    }
-  }, [path])
+  const [menuOpen, setMenuOpen] = useState(false)
+  const current = ADMIN_SECTIONS.find((section) => section.path === path) ?? ADMIN_SECTIONS[0]
   // One dot for both; the page separates them. Absent when switched off on that
   // page, or when the lookup failed and the page has nothing to say.
   const updates =
@@ -73,29 +61,38 @@ export function Admin({
     && (behind(versions.hub, versions.hub_latest) || outdatedAgents(nodes, versions.agent_latest).length > 0)
   return (
     <div className="flex flex-col gap-6 md:flex-row">
-      <nav ref={navRef} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
-        {ADMIN_SECTIONS.map(({ path: to, label, icon: Icon }) => {
-          const active = path === to
-          return (
-            <button
-              key={to}
-              onClick={() => go(to)}
-              aria-current={active ? "page" : undefined}
-              className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${
-                active ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"
-              }`}
-            >
-              <Icon className="size-4" />
-              {label}
-              {to === "/admin/update" && updates && (
-                <span className="ml-1 size-1.5 shrink-0 rounded-full bg-foreground md:ml-auto" title="有新版本" />
-              )}
-            </button>
-          )
-        })}
-      </nav>
+      <div className="min-w-0 md:w-40 md:shrink-0">
+        <button type="button" aria-controls="admin-navigation" aria-expanded={menuOpen}
+          onClick={() => setMenuOpen(!menuOpen)}
+          className="flex min-h-11 w-full items-center justify-between rounded-lg border bg-card px-3 text-sm font-medium md:hidden">
+          {current.label} <ChevronDown className="size-4" />
+        </button>
+        <nav id="admin-navigation" aria-label="管理后台"
+          className={`mt-2 rounded-lg border bg-card p-2 md:mt-0 md:block ${menuOpen ? "block" : "hidden"}`}>
+          {[
+            { label: "资源", sections: ADMIN_SECTIONS.slice(0, 3) },
+            { label: "监测", sections: ADMIN_SECTIONS.slice(3, 6) },
+            { label: "系统", sections: ADMIN_SECTIONS.slice(6) },
+          ].map(({ label, sections }) => (
+            <div key={label} className="flex flex-col gap-0.5 border-b py-2 first:pt-0 last:border-0 last:pb-0">
+              <p className="px-2 py-1 text-xs text-muted-foreground">{label}</p>
+              {sections.map(({ path: to, label, icon: Icon }) => (
+                <button key={to} type="button" aria-current={path === to ? "page" : undefined}
+                  onClick={() => { setMenuOpen(false); go(to) }}
+                  className="flex min-h-11 items-center gap-2 rounded-md border-s-2 border-transparent px-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-secondary aria-[current=page]:font-semibold aria-[current=page]:text-foreground md:min-h-9">
+                  <Icon className="size-4" /> {label}
+                  {to === "/admin/update" && updates && <span className="ml-auto size-1.5 rounded-full bg-primary" role="img" aria-label="有新版本" />}
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+      </div>
 
       <div className="min-w-0 flex-1">
+        {path !== "/admin/nodes" && path !== "/admin/traffic" && (
+          <h1 className="mb-4 text-2xl font-semibold tracking-tight">{current.label}</h1>
+        )}
         <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">加载中…</p>}>
         {path === "/admin/traffic" ? (
           <ProxyTrafficPage />

@@ -169,13 +169,13 @@ export function ProxyTrafficPage() {
 
   return <div className="space-y-5">
     <div className="flex items-center justify-between gap-3">
-      <h1 className="text-lg font-semibold">流量统计</h1>
+      <h1 className="text-2xl font-semibold tracking-tight">流量统计</h1>
       <Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)} disabled={loading}>
         <RefreshCw className={loading ? "animate-spin" : undefined} /> 刷新
       </Button>
     </div>
 
-    {overview && <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+    {overview && <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
       <StatCard label="用户累计代理流量" value={bytes(overview.total_bytes)} icon={Activity} />
       <StatCard label="累计上传" value={bytes(overview.uplink_bytes)} icon={Upload} />
       <StatCard label="累计下载" value={bytes(overview.downlink_bytes)} icon={Download} />

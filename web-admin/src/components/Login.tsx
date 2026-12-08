@@ -40,7 +40,8 @@ function callbackError(): string {
   }
 }
 
-export function Login({ github, userDefault, onModeChange, onDone }: {
+export function Login({ siteName, github, userDefault, onModeChange, onDone }: {
+  siteName: string
   github: boolean
   userDefault: boolean
   onModeChange: (mode: "user" | "admin") => void
@@ -77,7 +78,8 @@ export function Login({ github, userDefault, onModeChange, onDone }: {
 
   return (
     <div className="grid min-h-svh place-items-center p-6">
-      <Card className="w-full max-w-sm gap-5 p-6">
+      <Card className="w-full max-w-sm gap-5 border-t-4 border-t-primary p-6">
+        <h1 className="break-words text-2xl font-semibold tracking-tight">{siteName || "Monitor"}</h1>
         <div className="grid grid-cols-2 rounded-lg bg-muted p-1" role="tablist" aria-label="登录身份">
           {(["user", "admin"] as const).map((next) => (
             <button
@@ -91,7 +93,7 @@ export function Login({ github, userDefault, onModeChange, onDone }: {
                 setError("")
                 onModeChange(next)
               }}
-              className={`rounded-md px-3 py-2 text-sm font-medium transition-colors ${mode === next ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+              className={`min-h-11 rounded-md px-3 py-2 text-sm font-medium transition-colors ${mode === next ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
             >
               {next === "user" ? "用户登录" : "管理员登录"}
             </button>
@@ -99,7 +101,7 @@ export function Login({ github, userDefault, onModeChange, onDone }: {
         </div>
 
         {error && (
-          <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
+          <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
         )}
 
         {mode === "admin" && github && (
@@ -118,7 +120,7 @@ export function Login({ github, userDefault, onModeChange, onDone }: {
           </>
         )}
 
-        <form onSubmit={submit} className="space-y-3">
+        <form onSubmit={submit} className="flex flex-col gap-3">
           {mode === "user" && (
             <div className="space-y-1.5">
               <Label htmlFor="username" className="text-xs">用户名</Label>
@@ -142,7 +144,7 @@ export function Login({ github, userDefault, onModeChange, onDone }: {
               autoFocus={mode === "admin" && !github}
             />
           </div>
-          <Button type="submit" className="w-full" disabled={busy || !password || (mode === "user" && !username.trim())}>
+          <Button type="submit" className="min-h-11 w-full" disabled={busy || !password || (mode === "user" && !username.trim())}>
             {mode === "user" ? "登录用户中心" : "登录管理后台"}
           </Button>
         </form>

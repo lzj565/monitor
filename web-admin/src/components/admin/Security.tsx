@@ -46,7 +46,7 @@ export function Sessions({ rows, reload }: { rows: Session[]; reload: () => void
   }
 
   return (
-    <Card className="gap-4 p-5">
+    <Card className="gap-4 p-4 sm:p-5">
       <div>
         <h3 className="text-sm font-medium">登录会话</h3>
         <p className="mt-1 text-xs text-muted-foreground">
@@ -87,7 +87,7 @@ export function Security({ site }: { site: string }) {
     <div className="space-y-4">
       <Sessions rows={sessions.rows} reload={sessions.load} />
 
-      <Card className="gap-4 p-5">
+      <Card className="gap-4 p-4 sm:p-5">
         <div>
           <h3 className="text-sm font-medium">GitHub 单点登录</h3>
           <p className="mt-1 text-xs text-muted-foreground">
@@ -135,7 +135,7 @@ export function Security({ site }: { site: string }) {
         </div>
       </Card>
 
-      <Card className="gap-4 p-5">
+      <Card className="gap-4 p-4 sm:p-5">
         <div>
           <h3 className="text-sm font-medium">应急密码</h3>
           <p className="mt-1 text-xs text-muted-foreground">

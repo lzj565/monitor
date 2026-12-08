@@ -139,6 +139,7 @@ export default function App() {
     return (
       <>
         <Login
+          siteName={me.site_name}
           github={me.github}
           userDefault={path.startsWith("/user/")}
           onModeChange={(mode) => go(mode === "user" ? "/user/center" : "/admin/nodes")}
@@ -178,22 +179,22 @@ export default function App() {
     // shortened; these open after 300 ms.
     <TooltipProvider delayDuration={300}>
       <div className="min-h-svh">
-        <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
-          <div className="mx-auto flex max-w-7xl items-center gap-3 px-4 py-3">
+        <header className="sticky top-0 z-10 border-b bg-card">
+          <div className="mx-auto flex max-w-7xl items-center gap-1 px-4 py-2 sm:gap-3">
             {/* The site name is the way back to the status page, as in the
                 theme's own header. */}
-            <a href="/" className="font-semibold transition-opacity hover:opacity-70">
+            <a href="/" className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70">
               {me.site_name || "Monitor"}
             </a>
             <span className="text-xs text-muted-foreground">后台</span>
             <div className="flex-1" />
             <Button variant="ghost" size="sm" onClick={() => go("/user/center")}>
-              <UserRound /> 用户中心
+              <UserRound /> <span className="sr-only sm:not-sr-only">用户中心</span>
             </Button>
             {/* The status page is a separate app, so this is a navigation. */}
             <Button variant="ghost" size="sm" asChild>
               <a href="/">
-                <ExternalLink /> 状态面板
+                <ExternalLink /> <span className="sr-only sm:not-sr-only">状态面板</span>
               </a>
             </Button>
             <Button variant="ghost" size="icon" onClick={toggleTheme} title="切换主题">

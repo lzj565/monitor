@@ -14,25 +14,25 @@
 
 :root {
   --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.208 0.042 265.755);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.208 0.042 265.755);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.208 0.042 265.755);
-  --primary: oklch(0.208 0.042 265.755);
-  --primary-foreground: oklch(0.984 0.003 247.858);
-  --secondary: oklch(0.968 0.007 247.896);
-  --secondary-foreground: oklch(0.208 0.042 265.755);
-  --muted: oklch(0.968 0.007 247.896);
-  --muted-foreground: oklch(0.554 0.046 257.417);
-  --accent: oklch(0.968 0.007 247.896);
-  --accent-foreground: oklch(0.208 0.042 265.755);
+  --background: #F3F6F8;
+  --foreground: #182D3B;
+  --card: #FFFFFF;
+  --card-foreground: #182D3B;
+  --popover: #FFFFFF;
+  --popover-foreground: #182D3B;
+  --primary: #176481;
+  --primary-foreground: #FFFFFF;
+  --secondary: #E2EEF3;
+  --secondary-foreground: #182D3B;
+  --muted: #E2EEF3;
+  --muted-foreground: #536773;
+  --accent: #E2EEF3;
+  --accent-foreground: #182D3B;
   --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.929 0.013 255.508);
-  --input: oklch(0.929 0.013 255.508);
+  --border: #D0DDE4;
+  --input: #B0C2CC;
   --switch-off: oklch(0.62 0.04 257);
-  --ring: oklch(0.704 0.04 256.788);
+  --ring: #176481;
   --near: oklch(0.575 0.12 55);
   --over: oklch(0.5 0.14 27);
 }
@@ -41,25 +41,25 @@
    number spinners, checkboxes, scrollbars -- in the dark palette as well. */
 .dark {
   color-scheme: dark;
-  --background: oklch(0.129 0.042 264.695);
-  --foreground: oklch(0.984 0.003 247.858);
-  --card: oklch(0.208 0.042 265.755);
-  --card-foreground: oklch(0.984 0.003 247.858);
-  --popover: oklch(0.208 0.042 265.755);
-  --popover-foreground: oklch(0.984 0.003 247.858);
-  --primary: oklch(0.929 0.013 255.508);
-  --primary-foreground: oklch(0.208 0.042 265.755);
-  --secondary: oklch(0.279 0.041 260.031);
-  --secondary-foreground: oklch(0.984 0.003 247.858);
-  --muted: oklch(0.279 0.041 260.031);
-  --muted-foreground: oklch(0.704 0.04 256.788);
-  --accent: oklch(0.279 0.041 260.031);
-  --accent-foreground: oklch(0.984 0.003 247.858);
+  --background: #14212A;
+  --foreground: #E9F1F5;
+  --card: #1C2D38;
+  --card-foreground: #E9F1F5;
+  --popover: #1C2D38;
+  --popover-foreground: #E9F1F5;
+  --primary: #84C8E2;
+  --primary-foreground: #14212A;
+  --secondary: #263C49;
+  --secondary-foreground: #E9F1F5;
+  --muted: #263C49;
+  --muted-foreground: #A8BDC8;
+  --accent: #263C49;
+  --accent-foreground: #E9F1F5;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
+  --border: #344C5B;
+  --input: #536E7D;
   --switch-off: color-mix(in oklab, var(--input) 80%, transparent);
-  --ring: oklch(0.551 0.027 264.364);
+  --ring: #84C8E2;
   --near: oklch(0.8 0.1 65);
   --over: oklch(0.7 0.11 25);
 }
@@ -152,4 +152,11 @@
   35% { opacity: 1; transform: translateY(-2px) scale(1); }
   70% { opacity: 1; transform: translateY(-8px); }
   100% { opacity: 0; transform: translateY(-18px); }
+}
+
+@layer base {
+  :where(button, a, summary):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
 }
