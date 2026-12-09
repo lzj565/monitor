@@ -73,13 +73,7 @@ pub async fn create_command(
                 return answer(StatusCode::SERVICE_UNAVAILABLE, "命令队列已满，请稍后重试");
             }
         };
-        let message = json!({
-            "type": "command",
-            "id": id,
-            "action": body.method,
-            "params": body.params,
-        })
-        .to_string();
+        let message = crate::command::outbound(&id, &body.method, body.params);
         match agent.tx.try_send(message) {
             Ok(()) => (StatusCode::ACCEPTED, Json(json!({"command_id": id}))).into_response(),
             Err(_) => {

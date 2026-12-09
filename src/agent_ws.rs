@@ -35,6 +35,7 @@ const SILENCE: Duration = Duration::from_secs(120);
 const REPORT_SPACING: Duration = Duration::from_millis(500);
 /// Proxy accounting snapshots are more expensive than host metrics and arrive
 /// every five seconds from the Agent.
+const MAX_EXTENSION_MESSAGE: usize = 6 * 1024 * 1024 + 16 * 1024;
 const PROXY_TRAFFIC_SPACING: Duration = Duration::from_secs(4);
 const EXPIRED_USER_SYNC_RETRY: Duration = Duration::from_secs(30);
 
@@ -583,13 +584,15 @@ pub async fn handler(
     };
     let ip = crate::blocking::in_place(|| node_ip(&app, &headers, peer.ip())).to_string();
 
-    upgrade.read_buffer_size(crate::api::SOCKET_BUFFER).max_message_size(crate::api::MAX_FRAME).on_upgrade(
-        move |socket| async move {
+    upgrade
+        .read_buffer_size(crate::api::SOCKET_BUFFER)
+        .max_message_size(MAX_EXTENSION_MESSAGE)
+        .max_frame_size(MAX_EXTENSION_MESSAGE)
+        .on_upgrade(move |socket| async move {
             if let Err(e) = serve(app, node_id, &token, ip, socket).await {
                 debug!("node {node_id} disconnected: {e:#}");
             }
-        },
-    )
+        })
 }
 
 /// A glimpse rather than a session: an agent whose session runs over one
@@ -656,7 +659,7 @@ where
     let mut session = Session { tag, ..Session::default() };
 
     let outcome = async {
-        let capabilities = json!({"method": "capabilities", "params": {"sticky": STICKY}});
+        let capabilities = json!({"method": "capabilities", "params": {"sticky": STICKY, "max_extension_message_bytes": MAX_EXTENSION_MESSAGE}});
         send_frame(&mut socket, Message::Text(capabilities.to_string().into())).await?;
         let mut tasks_failing = false;
         send_tasks(&app, node_id, &mut socket, &mut tasks_failing).await?;
@@ -838,6 +841,11 @@ fn dispatch(
         params: Option<&'a RawValue>,
     }
     let envelope: Envelope<'_> = serde_json::from_str(text)?;
+    if text.len() > crate::api::MAX_FRAME {
+        let extension = envelope.kind.is_some_and(|kind| kind.get() == r#""command_result""#)
+            || envelope.method.as_deref() == Some("proxy.traffic");
+        anyhow::ensure!(extension && text.len() <= MAX_EXTENSION_MESSAGE, "message exceeds protocol limit");
+    }
     if envelope.kind.is_some_and(|kind| {
         serde_json::from_str::<String>(kind.get()).as_deref().ok() == Some("command_result")
     }) {
@@ -1559,7 +1567,7 @@ mod tests {
             assert!(!app.agents.read().unwrap().contains_key(&node_id));
             let id = command.lock().unwrap().clone().unwrap();
             let result = app.commands.get(&id, node_id).unwrap();
-            assert_eq!(result.status, "failed");
+            assert_eq!(result.status, "unknown");
             assert_eq!(result.error.unwrap().code, "AGENT_DISCONNECTED");
         }
     }
@@ -1741,6 +1749,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.commands.get(&stale_id, id).unwrap().status, "pending");
+    }
+
+    #[test]
+    fn large_config_result_uses_extension_budget() {
+        let app = app();
+        let id = node(&app);
+        let command_id = app.commands.start(id, 41, "singbox.config.get").unwrap();
+        let mut session = Session { tag: 41, ..Session::default() };
+        let content = "\u{0001}".repeat(1024 * 1024);
+        let response = json!({
+            "type": "command_result", "id": command_id, "ok": true,
+            "result": {"content": content}
+        })
+        .to_string();
+        assert!(response.len() > crate::api::MAX_FRAME);
+        assert!(response.len() <= MAX_EXTENSION_MESSAGE);
+        dispatch(&app, id, "ip", &response, &mut session, at(0)).unwrap();
+        let view = app.commands.get(&command_id, id).unwrap();
+        assert_eq!(view.result.unwrap()["content"].as_str().unwrap().len(), 1024 * 1024);
+
+        let ordinary = json!({"method": "hello", "params": {"name": "x".repeat(crate::api::MAX_FRAME)}});
+        assert!(dispatch(&app, id, "ip", &ordinary.to_string(), &mut session, at(1)).is_err());
     }
 
     #[test]

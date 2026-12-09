@@ -7,7 +7,21 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
-pub const PENDING_TIMEOUT: Duration = Duration::from_secs(35);
+pub const PENDING_TIMEOUT: Duration = Duration::from_secs(210);
+const START_BUDGET: Duration = Duration::from_secs(35);
+
+pub fn outbound(id: &str, action: &str, params: Value) -> String {
+    let start_before_ms =
+        (chrono::Utc::now().timestamp_millis().max(0) as u64) + START_BUDGET.as_millis() as u64;
+    serde_json::json!({
+        "type": "command",
+        "id": id,
+        "action": action,
+        "params": params,
+        "start_before_ms": start_before_ms,
+    })
+    .to_string()
+}
 pub const RESULT_TTL: Duration = Duration::from_secs(5 * 60);
 pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_COMMANDS: usize = 1024;
@@ -45,6 +59,7 @@ pub struct CommandView {
 enum State {
     Pending { started: Instant },
     Succeeded { result: Value, finished: Instant },
+    Unknown { error: CommandError, finished: Instant },
     Failed { error: CommandError, finished: Instant },
 }
 
@@ -146,7 +161,7 @@ impl Registry {
         sweep(&mut entries, now);
         for entry in entries.values_mut().filter(|e| e.node_id == node_id && e.session == session) {
             if matches!(entry.state, State::Pending { .. }) {
-                entry.state = State::Failed {
+                entry.state = State::Unknown {
                     error: CommandError {
                         code: "AGENT_DISCONNECTED".into(),
                         message: "agent connection ended before the command completed".into(),
@@ -168,6 +183,7 @@ impl Registry {
         let (status, result, error) = match &entry.state {
             State::Pending { .. } => ("pending", None, None),
             State::Succeeded { result, .. } => ("succeeded", Some(result.clone()), None),
+            State::Unknown { error, .. } => ("unknown", None, Some(error.clone())),
             State::Failed { error, .. } => ("failed", None, Some(error.clone())),
         };
         Some(CommandView { command_id: id.to_owned(), method: entry.method.clone(), status, result, error })
@@ -187,7 +203,7 @@ impl Registry {
 fn sweep(entries: &mut HashMap<String, Entry>, now: Instant) {
     entries.retain(|_, entry| match &entry.state {
         State::Pending { started } if now.saturating_duration_since(*started) >= PENDING_TIMEOUT => {
-            entry.state = State::Failed {
+            entry.state = State::Unknown {
                 error: CommandError {
                     code: "COMMAND_TIMEOUT".into(),
                     message: "agent did not return a result before the command timed out".into(),
@@ -197,9 +213,9 @@ fn sweep(entries: &mut HashMap<String, Entry>, now: Instant) {
             true
         }
         State::Pending { .. } => true,
-        State::Succeeded { finished, .. } | State::Failed { finished, .. } => {
-            now.saturating_duration_since(*finished) < RESULT_TTL
-        }
+        State::Succeeded { finished, .. }
+        | State::Failed { finished, .. }
+        | State::Unknown { finished, .. } => now.saturating_duration_since(*finished) < RESULT_TTL,
     });
 }
 
@@ -250,9 +266,20 @@ mod tests {
         let disconnected = registry.start(7, 11, "singbox.config.get").unwrap();
         registry.disconnect(7, 11);
         let view = registry.get(&disconnected, 7).unwrap();
-        assert_eq!(view.status, "failed");
+        assert_eq!(view.status, "unknown");
         assert_eq!(view.error.unwrap().code, "AGENT_DISCONNECTED");
         assert!(!registry.complete(&disconnected, 7, 11, Ok(Value::Null)));
+    }
+
+    #[test]
+    fn accepts_completion_after_the_admission_deadline() {
+        let registry = Registry::default();
+        let now = Instant::now();
+        let id = registry.start(7, 11, "singbox.config.apply").unwrap();
+        let later = now + START_BUDGET + Duration::from_secs(1);
+        assert_eq!(registry.get_at(&id, 7, later).unwrap().status, "pending");
+        assert!(registry.complete_at(&id, 7, 11, Ok(Value::Null), later));
+        assert_eq!(registry.get_at(&id, 7, later).unwrap().status, "succeeded");
     }
 
     #[test]
@@ -291,7 +318,7 @@ mod tests {
             let mut entries = registry.entries.lock().unwrap();
             let id = entries.keys().next().unwrap().clone();
             let entry = entries.get_mut(&id).unwrap();
-            entry.state = State::Failed {
+            entry.state = State::Unknown {
                 error: CommandError { code: "X".into(), message: "x".into() },
                 finished: Instant::now() - RESULT_TTL,
             };

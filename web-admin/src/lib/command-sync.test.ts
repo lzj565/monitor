@@ -24,6 +24,10 @@ assert.equal(result.pending.length, 0)
 assert.equal(attempts.get(1), 2)
 assert.equal(attempts.get(2), 2)
 
+const unknown = await resolveCommandSync(report, async () => ({ status: "unknown" }))
+assert.equal(unknown.pending.length, 12)
+assert.equal(unknown.failed.length, 0)
+
 // Even a transport ignoring abort must obey the overall deadline.
 const timeout = await resolveCommandSync(report, () => new Promise(() => {}), { timeout: 25, interval: 1 })
 assert.equal(timeout.pending.length, 12)

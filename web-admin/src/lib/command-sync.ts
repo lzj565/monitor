@@ -45,6 +45,11 @@ export async function resolveCommandSync(
             finished = true
             break
           }
+          if (command.status === "unknown") {
+            resolution.pending.push(node_id)
+            finished = true
+            break
+          }
           if (command.status === "failed") {
             resolution.failed.push({ node_id, message: command.error?.message ?? "Agent 应用失败" })
             finished = true

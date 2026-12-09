@@ -209,13 +209,7 @@ pub(crate) fn enqueue_generated_config_id(
     let session = agent.session;
     let id =
         app.commands.start(node_id, session, method).map_err(|StartError::Full| EnqueueFailure::QueueFull)?;
-    let message = json!({
-        "type": "command",
-        "id": id,
-        "action": method,
-        "params": {"content": content},
-    })
-    .to_string();
+    let message = crate::command::outbound(&id, method, json!({"content": content}));
     match agent.tx.try_send(message) {
         Ok(()) => Ok(id),
         Err(_) => {
