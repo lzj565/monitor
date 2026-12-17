@@ -3034,16 +3034,22 @@ fn node_traffic_keeps_totals_when_opening_or_restoring_v34() {
     let mut draft = proxy_draft("old", true);
     draft.enabled = true;
     let proxy_id = source.create_proxy(node_id, &draft).unwrap().unwrap();
-    source.conn().execute(
-        "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_uplink_counter,
+    source
+        .conn()
+        .execute(
+            "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_uplink_counter,
             last_downlink_counter,created_at,updated_at) VALUES(?1,50,50,300,300,1,1)",
-        [node_id],
-    ).unwrap();
-    source.conn().execute_batch(
-        "ALTER TABLE proxies DROP COLUMN last_inbound_uplink_counter;
+            [node_id],
+        )
+        .unwrap();
+    source
+        .conn()
+        .execute_batch(
+            "ALTER TABLE proxies DROP COLUMN last_inbound_uplink_counter;
          ALTER TABLE proxies DROP COLUMN last_inbound_downlink_counter;
          PRAGMA user_version=34;",
-    ).unwrap();
+        )
+        .unwrap();
     let backup = format!("{}.copy", scratch.0);
     source.backup_into(&backup).unwrap();
     drop(source);

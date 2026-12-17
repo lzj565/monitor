@@ -352,10 +352,12 @@ impl Db {
             let Some(reading) = inbounds.get(&format!("proxy-{proxy_id}")) else {
                 continue;
             };
-            inbound_delta.uplink = inbound_delta.uplink
+            inbound_delta.uplink = inbound_delta
+                .uplink
                 .checked_add(counter_delta(reading.uplink, last_up))
                 .context("inbound uplink delta exceeds SQLite integer range")?;
-            inbound_delta.downlink = inbound_delta.downlink
+            inbound_delta.downlink = inbound_delta
+                .downlink
                 .checked_add(counter_delta(reading.downlink, last_down))
                 .context("inbound downlink delta exceeds SQLite integer range")?;
             tx.execute(
@@ -403,8 +405,11 @@ impl Db {
             )
             .optional()?
             .unwrap_or_default();
-        let total_up = up.checked_add(inbound_delta.uplink).context("node uplink total exceeds SQLite integer range")?;
-        let total_down = down.checked_add(inbound_delta.downlink).context("node downlink total exceeds SQLite integer range")?;
+        let total_up =
+            up.checked_add(inbound_delta.uplink).context("node uplink total exceeds SQLite integer range")?;
+        let total_down = down
+            .checked_add(inbound_delta.downlink)
+            .context("node downlink total exceeds SQLite integer range")?;
         tx.execute(
             "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_seen_at,created_at,updated_at)
              VALUES(?1,?2,?3,?4,?4,?4)

@@ -749,8 +749,16 @@ pub(super) fn migrate(conn: &Connection, from: i64) -> Result<()> {
         }
     }
     if from < 35 {
-        add_column(&tx, "proxies", "last_inbound_uplink_counter INTEGER CHECK (last_inbound_uplink_counter >= 0)")?;
-        add_column(&tx, "proxies", "last_inbound_downlink_counter INTEGER CHECK (last_inbound_downlink_counter >= 0)")?;
+        add_column(
+            &tx,
+            "proxies",
+            "last_inbound_uplink_counter INTEGER CHECK (last_inbound_uplink_counter >= 0)",
+        )?;
+        add_column(
+            &tx,
+            "proxies",
+            "last_inbound_downlink_counter INTEGER CHECK (last_inbound_downlink_counter >= 0)",
+        )?;
         tx.execute_batch(
             "UPDATE proxies SET last_inbound_uplink_counter=NULL,last_inbound_downlink_counter=NULL;
              UPDATE proxy_node_traffic SET last_uplink_counter=NULL,last_downlink_counter=NULL;",
