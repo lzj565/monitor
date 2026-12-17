@@ -494,7 +494,10 @@ export function trafficTone(n: Node, warnAt: number) {
   return n.month_used * 100 >= n.traffic_limit * warnAt ? "text-near" : ""
 }
 
-const ATTENTION: [key: string, label: string, test: (n: Node, warnAt: number, expiryDays: number) => boolean][] = [
+const STATUS_FILTERS: [key: string, label: string, test: (n: Node, warnAt: number, expiryDays: number) => boolean][] = [
+  ["all", "全部", () => true],
+  ["online", "在线", (n) => n.online],
+  ["offline", "离线", (n) => !n.online],
   ["traffic", "流量预警", (n, warnAt) => trafficTone(n, warnAt) !== ""],
   ["expiring", "即将到期", (n, _, days) => n.expires_in !== null && n.expires_in <= days],
   ["private", "不公开", (n) => !n.public],
@@ -606,7 +609,7 @@ const NodeRow = memo(
               the three-character 不公开, so a lone pill sits where it
               would above that one and every row lines up. */}
           <div className="flex w-fit min-w-14 flex-col items-center gap-1">
-            <Badge variant={p.online ? "default" : "secondary"} className={p.online ? "admin-online" : "admin-offline"}>
+            <Badge variant={p.online ? "default" : "secondary"} className="font-normal">
               {p.online ? "在线" : "离线"}
             </Badge>
             {!p.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
@@ -681,16 +684,14 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   // Counted within the search and the group, so each count is what its filter
   // would then show.
   const found = inGroup(searchNodes(drag.order, query), group)
-  const attention = ATTENTION.map(([key, label, test]) => ({ key, label, rows: found.filter((n) => test(n, warnAt, expiryDays)) }))
-  const picked = attention.find((a) => a.key === status)
-  const showChips = !!picked || ATTENTION.some(([, , test]) => nodes.some((n) => test(n, warnAt, expiryDays)))
-  const chips = attention
-    .filter((a) => a.key === status || a.rows.length)
-    .map((a) => ({ key: a.key, label: <>{a.label} <span className="tnum ml-0.5 text-xs font-normal text-muted-foreground">{a.rows.length}</span></> }))
-  const onlineCount = found.filter((node) => node.online).length
-  const visible = status === "online" ? found.filter((node) => node.online)
-    : status === "offline" ? found.filter((node) => !node.online)
-    : picked?.rows ?? found
+  const filters = STATUS_FILTERS.map(([key, label, test]) => ({
+    key, label, rows: key === "all" ? found : found.filter((n) => test(n, warnAt, expiryDays)),
+  }))
+  const picked = filters.find((a) => a.key === status)
+  const visible = picked?.rows ?? found
+  const chips = filters
+    .filter((a) => ["all", "online", "offline", status].includes(a.key) || a.rows.length)
+    .map((a) => ({ key: a.key, label: <>{a.label} <span className={`tnum ml-0.5 text-xs font-normal ${a.key === status ? "text-muted-foreground" : ""}`}>{a.rows.length}</span></> }))
   useEffect(() => {
     if (!reveal.current) return
     const { id, group: joined } = reveal.current
@@ -802,31 +803,17 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   }
 
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="admin-title">节点</h1>
-        </div>
-        <Button disabled={!!refusal} onClick={() => setCreating(true)}>
-          <Plus /> 添加节点
-        </Button>
-      </div>
-      <div className="admin-status-strip" role="group" aria-label="按在线状态筛选">
-        {([["all", "全部节点", found.length], ["online", "在线", onlineCount], ["offline", "离线", found.length - onlineCount]] as const).map(([key, label, count]) => (
-          <button key={key} type="button" data-status={key} aria-pressed={status === key} onClick={() => narrow(setStatus)(key)}>
-            <span>{label}</span><strong className="tnum">{count}</strong>
-          </button>
-        ))}
-      </div>
+    <div className="space-y-4">
+      <h1 className="sr-only">节点</h1>
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
       <div className="admin-toolbar justify-end">
-        <div className="mr-auto flex w-full gap-2 sm:w-auto">
-          <AdminSearchInput className="min-w-0 flex-1 sm:w-64 sm:flex-none" ariaLabel="搜索节点" placeholder="名称/地址/地区/分组" value={query} onChange={narrow(setQuery)} />
+        <div className="mr-auto flex w-full gap-2 sm:w-auto xl:mr-0">
+          <AdminSearchInput className="min-w-0 flex-1 sm:w-64 sm:flex-none xl:w-48" ariaLabel="搜索节点" placeholder="名称/地址/地区/分组" value={query} onChange={narrow(setQuery)} />
           <GroupFilter nodes={nodes} value={group} onChange={narrow(setGroup)} className="w-32" />
         </div>
-        {showChips && <div className="order-last min-h-8 w-full xl:order-none xl:mr-auto xl:w-auto">
-          {chips.length > 0 && <Segments label="按状态筛选" value={status} onPick={(key) => narrow(setStatus)(status === key ? "all" : key)} options={chips} />}
-        </div>}
+        <div className="order-last w-full xl:order-none xl:mr-auto xl:w-auto">
+          <Segments label="按状态筛选" value={status} onPick={(key) => narrow(setStatus)(status === key ? "all" : key)} options={chips} />
+        </div>
         <Button variant="outline" disabled={!nodes.length} onClick={() => setGrouping(true)}>
           <Layers /> 分组
         </Button>
@@ -834,6 +821,9 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
             remember they left one open. */}
         <Button variant="outline" disabled={!!refusal} onClick={() => { reg.sync(); setRegistering(true) }}>
           <Server /> 批量添加{reg.left > 0 && ` · ${Math.ceil(reg.left / 60)} 分`}
+        </Button>
+        <Button disabled={!!refusal} onClick={() => setCreating(true)}>
+          <Plus /> 添加节点
         </Button>
       </div>
 

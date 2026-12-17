@@ -169,7 +169,7 @@ export function ProxyTrafficPage() {
 
   return <div className="space-y-5">
     <div className="flex items-center justify-between gap-3">
-      <h1 className="admin-title">流量统计</h1>
+      <h1 className="text-lg font-semibold">流量统计</h1>
       <Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)} disabled={loading}>
         <RefreshCw className={loading ? "animate-spin" : undefined} /> 刷新
       </Button>

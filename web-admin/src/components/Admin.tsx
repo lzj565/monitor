@@ -1,9 +1,8 @@
 import { AdminResourcesProvider } from "@/components/AdminResources"
-import { useState } from "react"
-import { Activity, ArrowUpCircle, Bell, Menu, Database, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
+import { Activity, ArrowUpCircle, Bell, Database, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
 import { behind, outdatedAgents, type Node } from "@/lib/api"
 import { useVersions } from "./admin/hooks"
-import { lazy, Suspense } from "react"
+import { lazy, Suspense, useEffect, useRef } from "react"
 
 const Nodes = lazy(() => import("./admin/Nodes").then((m) => ({ default: m.Nodes })))
 const Ping = lazy(() => import("./admin/Ping").then((m) => ({ default: m.Ping })))
@@ -55,7 +54,20 @@ export function Admin({
   reloadMe: () => void
 }) {
   const { versions, error: versionError, reload } = useVersions()
-  const [menuOpen, setMenuOpen] = useState(false)
+  // Below `md` the sections are one scrolling row about twice the width of a
+  // phone, so a page opened directly would otherwise have its button out of
+  // view. Only the row scrolls, never the window.
+  const navRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const nav = navRef.current
+    const current = nav?.querySelector<HTMLElement>("[aria-current=page]")
+    if (!nav || !current) return
+    const row = nav.getBoundingClientRect()
+    const button = current.getBoundingClientRect()
+    if (button.left < row.left || button.right > row.right) {
+      nav.scrollLeft += button.left - row.left - (row.width - button.width) / 2
+    }
+  }, [path])
   const current = ADMIN_SECTIONS.find((section) => section.path === path) ?? ADMIN_SECTIONS[0]
   // One dot for both; the page separates them. Absent when switched off on that
   // page, or when the lookup failed and the page has nothing to say.
@@ -63,50 +75,39 @@ export function Admin({
     !!versions?.notice
     && (behind(versions.hub, versions.hub_latest) || outdatedAgents(nodes ?? [], versions.agent_latest).length > 0)
   return (
-    <div className="admin-layout">
-      <div className="admin-sidebar" onKeyDown={(event) => {
-        if (event.key === "Escape" && menuOpen) {
-          setMenuOpen(false)
-          event.currentTarget.querySelector("button")?.focus()
-        }
-      }}>
-        <button type="button" aria-controls="admin-navigation" aria-expanded={menuOpen}
-          onClick={() => setMenuOpen(!menuOpen)}
-          className="admin-menu-toggle">
-          <span className="flex items-center gap-2"><Menu className="size-4" /> 菜单</span><span>{current.label}</span>
-        </button>
-        <nav id="admin-navigation" aria-label="管理后台"
-          className="admin-navigation" data-open={menuOpen}>
-          {[
-            { label: "资源", sections: ADMIN_SECTIONS.slice(0, 3) },
-            { label: "监测", sections: ADMIN_SECTIONS.slice(3, 6) },
-            { label: "系统", sections: ADMIN_SECTIONS.slice(6) },
-          ].map(({ label, sections }) => (
-            <div key={label} className="flex flex-col gap-0.5 border-b py-2 first:pt-0 last:border-0 last:pb-0">
-              <p className="px-2 py-1 text-xs text-muted-foreground">{label}</p>
-              {sections.map(({ path: to, label, icon: Icon }) => (
-                <a key={to} href={to} aria-current={current.path === to ? "page" : undefined}
-                  onClick={(event) => {
-                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-                    event.preventDefault()
-                    setMenuOpen(false)
-                    if (path !== to || search) { go(to); window.scrollTo(0, 0) }
-                    document.getElementById("admin-content")?.focus({ preventScroll: true })
-                  }}
-                  className="flex min-h-11 items-center gap-2 rounded-md border-s-2 border-transparent px-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-secondary aria-[current=page]:font-semibold aria-[current=page]:text-foreground lg:min-h-9">
-                  <Icon className="size-4" /> {label}
-                  {to === "/admin/update" && updates && <span className="ml-auto size-1.5 rounded-full bg-primary" role="img" aria-label="有新版本" />}
-                </a>
-              ))}
-            </div>
-          ))}
-        </nav>
-      </div>
+    <div className="mx-auto flex max-w-7xl flex-col gap-6 px-4 py-6 md:flex-row">
+      <nav id="admin-navigation" aria-label="管理后台" ref={navRef} className="flex gap-1 overflow-x-auto md:w-44 md:shrink-0 md:flex-col md:overflow-visible">
+        {ADMIN_SECTIONS.map(({ path: to, label, icon: Icon }) => {
+          const active = current.path === to
+          return (
+            <a
+              key={to}
+              href={to}
+              onClick={(event) => {
+                if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                event.preventDefault()
+                if (path !== to || search) { go(to); window.scrollTo(0, 0) }
+                document.getElementById("admin-content")?.focus({ preventScroll: true })
+              }}
+              aria-current={active ? "page" : undefined}
+              className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm transition-colors ${
+                active ? "bg-secondary font-medium" : "text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <Icon className="size-4" />
+              {label}
+              {to === "/admin/update" && updates && (
+                <span className="ml-1 size-1.5 shrink-0 rounded-full bg-foreground md:ml-auto" role="img" aria-label="有新版本" title="有新版本" />
+              )}
+            </a>
+          )
+        })}
+      </nav>
 
-      <main id="admin-content" tabIndex={-1} className="admin-content">
+      <main id="admin-content" tabIndex={-1} className="min-w-0 flex-1 scroll-mt-20 focus:outline-none">
         {nodeError && <div role="alert" className="admin-feedback"><span>{nodes && !nodeError.includes("上次") ? "正在显示上次取得的节点数据。 " : ""}{nodeError}</span><button type="button" onClick={refresh} className="underline underline-offset-4">重试</button></div>}
         {(!nodes || (current.path !== "/admin/nodes" && current.path !== "/admin/traffic")) && (
-          <h1 className="admin-title">{current.label}</h1>
+          <h1 className="sr-only">{current.label}</h1>
         )}
         {nodes ? <AdminResourcesProvider nodes={nodes}><Suspense fallback={<p role="status" className="admin-placeholder">加载中…</p>}>
         {path === "/admin/traffic" ? (

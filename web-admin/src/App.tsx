@@ -175,10 +175,10 @@ export default function App() {
     // The browser's own title tooltip waits a second or more and cannot be
     // shortened; these open after 300 ms.
     <TooltipProvider delayDuration={300}>
-      <div className="admin-shell">
+      <div className="min-h-svh">
         <a href="#admin-content" className="sr-only focus:not-sr-only focus:fixed focus:z-20 focus:bg-card focus:p-3">跳到主要内容</a>
-        <header className="admin-topbar">
-          <div className="mx-auto flex max-w-[100rem] items-center gap-1 px-3 sm:gap-3 sm:px-5">
+        <header aria-label="管理后台" className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
+          <div className="mx-auto flex max-w-7xl items-center gap-1 px-4 py-3 sm:gap-3">
             {/* The site name is the way back to the status page, as in the
                 theme's own header. */}
             <a href="/" className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70">

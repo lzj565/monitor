@@ -559,7 +559,7 @@ export function Segments<K extends string>({ label, options, value, onPick }: {
           type="button"
           aria-pressed={value === o.key}
           onClick={() => onPick(o.key)}
-          className={`rounded-md px-3 py-1 text-sm transition-colors ${value === o.key ? "bg-background font-medium shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+          className={`rounded-md px-3 py-1 text-sm transition-colors ${value === o.key ? "bg-background font-medium shadow-sm" : "text-foreground/65 hover:text-foreground"}`}
         >
           {o.label}
         </button>

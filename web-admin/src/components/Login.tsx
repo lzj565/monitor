@@ -78,8 +78,8 @@ export function Login({ siteName, github, userDefault, onModeChange, onDone }: {
 
   return (
     <div className="grid min-h-svh place-items-center p-6">
-      <Card className="w-full max-w-sm gap-5 border-t-4 border-t-primary p-6">
-        <h1 className="break-words text-2xl font-semibold tracking-tight">{siteName || "Monitor"}</h1>
+      <Card className="w-full max-w-sm gap-5 p-6">
+        <h1 className="break-words text-lg font-semibold">{siteName || "Monitor"}</h1>
         <div className="grid grid-cols-2 rounded-lg bg-muted p-1" role="tablist" aria-label="登录身份">
           {(["user", "admin"] as const).map((next) => (
             <button
@@ -93,7 +93,7 @@ export function Login({ siteName, github, userDefault, onModeChange, onDone }: {
                 setError("")
                 onModeChange(next)
               }}
-              className={`min-h-11 rounded-md px-3 py-2 text-sm font-medium transition-colors ${mode === next ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+              className={`pointer-coarse:min-h-11 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${mode === next ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
             >
               {next === "user" ? "用户登录" : "管理员登录"}
             </button>
@@ -144,7 +144,7 @@ export function Login({ siteName, github, userDefault, onModeChange, onDone }: {
               autoFocus={mode === "admin" && !github}
             />
           </div>
-          <Button type="submit" className="min-h-11 w-full" disabled={busy || !password || (mode === "user" && !username.trim())}>
+          <Button type="submit" className="w-full pointer-coarse:min-h-11" disabled={busy || !password || (mode === "user" && !username.trim())}>
             {mode === "user" ? "登录用户中心" : "登录管理后台"}
           </Button>
         </form>

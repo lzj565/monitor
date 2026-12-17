@@ -93,8 +93,8 @@ export function Data() {
   )
 
   return (
-    <div className="max-w-4xl space-y-4">
-      <Card className="gap-4 p-4 sm:p-5">
+    <div className="space-y-4">
+      <Card className="gap-4 p-5">
         <h3 className="text-sm font-medium">数据库</h3>
         {/* Five columns: the file and the window on one row, the four row counts
             on the next. On two columns the free space takes a row of its own, so
@@ -114,7 +114,7 @@ export function Data() {
         </p>
       </Card>
 
-      <Card className="gap-4 p-4 sm:p-5">
+      <Card className="gap-4 p-5">
         <div>
           <h3 className="text-sm font-medium">回收空间</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
@@ -128,7 +128,7 @@ export function Data() {
         </div>
       </Card>
 
-      <Card className="gap-4 p-4 sm:p-5">
+      <Card className="gap-4 p-5">
         <div>
           <h3 className="text-sm font-medium">备份与恢复</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
