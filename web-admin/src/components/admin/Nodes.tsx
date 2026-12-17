@@ -495,7 +495,6 @@ export function trafficTone(n: Node, warnAt: number) {
 }
 
 const ATTENTION: [key: string, label: string, test: (n: Node, warnAt: number, expiryDays: number) => boolean][] = [
-  ["offline", "离线", (n) => !n.online],
   ["traffic", "流量预警", (n, warnAt) => trafficTone(n, warnAt) !== ""],
   ["expiring", "即将到期", (n, _, days) => n.expires_in !== null && n.expires_in <= days],
   ["private", "不公开", (n) => !n.public],
@@ -607,7 +606,7 @@ const NodeRow = memo(
               the three-character 不公开, so a lone pill sits where it
               would above that one and every row lines up. */}
           <div className="flex w-fit min-w-14 flex-col items-center gap-1">
-            <Badge variant={p.online ? "default" : "secondary"} className={p.online ? "font-normal" : "bg-destructive/10 font-medium text-destructive"}>
+            <Badge variant={p.online ? "default" : "secondary"} className={p.online ? "admin-online" : "admin-offline"}>
               {p.online ? "在线" : "离线"}
             </Badge>
             {!p.isPublic && <Badge variant="outline" className="font-normal">不公开</Badge>}
@@ -684,17 +683,20 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   const found = inGroup(searchNodes(drag.order, query), group)
   const attention = ATTENTION.map(([key, label, test]) => ({ key, label, rows: found.filter((n) => test(n, warnAt, expiryDays)) }))
   const picked = attention.find((a) => a.key === status)
-  const showChips = status !== "all" || ATTENTION.some(([, , test]) => nodes.some((n) => test(n, warnAt, expiryDays)))
+  const showChips = !!picked || ATTENTION.some(([, , test]) => nodes.some((n) => test(n, warnAt, expiryDays)))
   const chips = attention
     .filter((a) => a.key === status || a.rows.length)
     .map((a) => ({ key: a.key, label: <>{a.label} <span className="tnum ml-0.5 text-xs font-normal text-muted-foreground">{a.rows.length}</span></> }))
-  const visible = picked?.rows ?? found
+  const onlineCount = found.filter((node) => node.online).length
+  const visible = status === "online" ? found.filter((node) => node.online)
+    : status === "offline" ? found.filter((node) => !node.online)
+    : picked?.rows ?? found
   useEffect(() => {
     if (!reveal.current) return
     const { id, group: joined } = reveal.current
     const node = nodes.find((n) => n.id === id)
     if (!node || (joined !== undefined && node.group !== joined)) return
-    document.querySelector(`tbody tr[data-id="${id}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" })
+    document.querySelector(`tbody tr[data-id="${id}"]`)?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" })
     reveal.current = null
   })
   const searching = query.trim() !== "" || group !== "all" || status !== "all"
@@ -799,24 +801,25 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
     }
   }
 
-  const onlineCount = nodes.filter((node) => node.online).length
-
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">节点</h1>
-          <div className="tnum mt-1 flex gap-3 text-sm">
-            <span className="text-primary">{onlineCount} 在线</span>
-            <span className={onlineCount === nodes.length ? "text-muted-foreground" : "text-destructive"}>{nodes.length - onlineCount} 离线</span>
-          </div>
+          <h1 className="admin-title">节点</h1>
         </div>
         <Button disabled={!!refusal} onClick={() => setCreating(true)}>
           <Plus /> 添加节点
         </Button>
       </div>
+      <div className="admin-status-strip" role="group" aria-label="按在线状态筛选">
+        {([["all", "全部节点", found.length], ["online", "在线", onlineCount], ["offline", "离线", found.length - onlineCount]] as const).map(([key, label, count]) => (
+          <button key={key} type="button" data-status={key} aria-pressed={status === key} onClick={() => narrow(setStatus)(key)}>
+            <span>{label}</span><strong className="tnum">{count}</strong>
+          </button>
+        ))}
+      </div>
       {refusal && <p className="text-sm text-muted-foreground">{refusal}</p>}
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="admin-toolbar justify-end">
         <div className="mr-auto flex w-full gap-2 sm:w-auto">
           <AdminSearchInput className="min-w-0 flex-1 sm:w-64 sm:flex-none" ariaLabel="搜索节点" placeholder="名称/地址/地区/分组" value={query} onChange={narrow(setQuery)} />
           <GroupFilter nodes={nodes} value={group} onChange={narrow(setGroup)} className="w-32" />
@@ -835,7 +838,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
       </div>
 
       <Card className="overflow-x-auto p-0">
-        <Table className={frozen ? "table-fixed" : ""} style={frozen ? { minWidth: frozen.width } : undefined}>
+        <Table scrollLabel="节点列表" className={frozen ? "table-fixed" : ""} style={frozen ? { minWidth: frozen.width } : undefined}>
           <TableHeader>
             {/* Percentages, or the address column swallows every spare pixel
                 and pushes status across the table. */}
@@ -901,9 +904,10 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         {/* Below the table rather than a row spanning it: below xl the span
             would count the hidden expiry column and add a column of its own. */}
         {!visible.length && (
-          <p className="py-10 text-center text-sm text-muted-foreground">
+          <div className="py-10 text-center text-sm text-muted-foreground">
             {!nodes.length ? "还没有节点，右上角添加" : picked && found.length ? `当前没有${picked.label}的节点` : "没有匹配的节点"}
-          </p>
+            {!!nodes.length && searching && <Button className="mx-auto mt-2 flex" variant="outline" size="sm" onClick={() => { narrow(setQuery)(""); setGroup("all"); setStatus("all") }}>清除筛选</Button>}
+          </div>
         )}
       </Card>
 

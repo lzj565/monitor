@@ -1,4 +1,3 @@
-import { AdminResourcesProvider } from "@/components/AdminResources"
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { ExternalLink, LogOut, Moon, Sun, UserRound } from "lucide-react"
 import { Toaster } from "sonner"
@@ -167,8 +166,6 @@ export default function App() {
     </>
   }
 
-  const sorted = nodes ?? []
-
   async function signOut() {
     await api("/auth/logout", { method: "POST" }).catch(() => {})
     location.href = "/"
@@ -178,9 +175,10 @@ export default function App() {
     // The browser's own title tooltip waits a second or more and cannot be
     // shortened; these open after 300 ms.
     <TooltipProvider delayDuration={300}>
-      <div className="min-h-svh">
-        <header className="sticky top-0 z-10 border-b bg-card">
-          <div className="mx-auto flex max-w-7xl items-center gap-1 px-4 py-2 sm:gap-3">
+      <div className="admin-shell">
+        <a href="#admin-content" className="sr-only focus:not-sr-only focus:fixed focus:z-20 focus:bg-card focus:p-3">跳到主要内容</a>
+        <header className="admin-topbar">
+          <div className="mx-auto flex max-w-[100rem] items-center gap-1 px-3 sm:gap-3 sm:px-5">
             {/* The site name is the way back to the status page, as in the
                 theme's own header. */}
             <a href="/" className="min-w-0 truncate font-semibold transition-opacity hover:opacity-70">
@@ -197,39 +195,31 @@ export default function App() {
                 <ExternalLink /> <span className="sr-only sm:not-sr-only">状态面板</span>
               </a>
             </Button>
-            <Button variant="ghost" size="icon" onClick={toggleTheme} title="切换主题">
+            <Button variant="ghost" size="icon" onClick={toggleTheme} title="切换主题" aria-label={dark ? "切换到亮色" : "切换到暗色"}>
               {dark ? <Sun /> : <Moon />}
             </Button>
-            <Button variant="ghost" size="icon" onClick={signOut} title="退出登录">
+            <Button variant="ghost" size="icon" onClick={signOut} title="退出登录" aria-label="退出登录">
               <LogOut />
             </Button>
           </div>
         </header>
 
-      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6">
-        {error && <p className="text-sm text-destructive">{error}</p>}
-        {!nodes ? (
-          <Skeleton className="h-64" />
-        ) : (
-          <AdminResourcesProvider nodes={sorted}>
-            <Admin
-              path={path}
-              search={search}
-              go={go}
-              nodes={nodes}
-              refresh={refresh}
-              // The hub's own public URL rather than this browser's address: the
-              // panel is frequently reached over a loopback port behind a proxy,
-              // while the install command and OAuth callback need the real one.
-              site={me.site || location.origin}
-              // Why this page cannot add nodes, measured by the rule the hub applies
-              // to the `Origin` it receives; empty when it can.
-              refusal={provisionRefusal(location.origin, me.site)}
-              reloadMe={loadMe}
-            />
-          </AdminResourcesProvider>
-        )}
-      </main>
+        <Admin
+          path={path}
+          search={search}
+          go={go}
+          nodes={nodes}
+          nodeError={error}
+          refresh={refresh}
+          // The hub's own public URL rather than this browser's address: the
+          // panel is frequently reached over a loopback port behind a proxy,
+          // while the install command and OAuth callback need the real one.
+          site={me.site || location.origin}
+          // Why this page cannot add nodes, measured by the rule the hub applies
+          // to the `Origin` it receives; empty when it can.
+          refusal={provisionRefusal(location.origin, me.site)}
+          reloadMe={loadMe}
+        />
 
         <Toaster position="top-center" theme={dark ? "dark" : "light"} />
       </div>

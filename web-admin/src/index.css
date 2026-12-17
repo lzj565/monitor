@@ -160,3 +160,105 @@
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   }
 }
+
+/* Administration uses its own layout so the shared login and portal keep theirs. */
+.admin-shell {
+  --admin-bar-height: 3.5rem;
+  --admin-online: #126554;
+  --admin-warning: #8a560e;
+  --admin-offline: #ac2634;
+  min-height: 100svh;
+}
+
+.dark .admin-shell {
+  --admin-online: #88d7bd;
+  --admin-warning: #f2c773;
+  --admin-offline: #ff9aa7;
+}
+
+.admin-topbar {
+  @apply sticky top-0 z-10 border-b bg-card;
+}
+
+.admin-topbar > div { min-height: var(--admin-bar-height); }
+
+.admin-layout {
+  @apply mx-auto grid max-w-[100rem] gap-4 px-3 py-4 sm:px-5 lg:grid-cols-[11rem_minmax(0,1fr)] lg:gap-6;
+  align-items: start;
+}
+
+.admin-sidebar { min-width: 0; }
+
+.admin-menu-toggle {
+  @apply flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border bg-card px-3 text-sm font-medium lg:hidden;
+}
+
+.admin-navigation {
+  @apply mt-2 hidden rounded-lg border bg-card p-2 lg:mt-0 lg:block;
+}
+
+.admin-navigation[data-open="true"] { display: block; }
+
+@media (width >= 64rem) {
+  .admin-sidebar {
+    position: sticky;
+    top: calc(var(--admin-bar-height) + 1rem);
+  }
+
+  .admin-navigation {
+    max-height: calc(100svh - var(--admin-bar-height) - 2rem);
+    overflow-y: auto;
+  }
+}
+
+.admin-content {
+  @apply min-w-0;
+  scroll-margin-top: calc(var(--admin-bar-height) + 1rem);
+}
+
+.admin-content:focus { outline: none; }
+.admin-title { @apply mb-3 text-2xl font-semibold tracking-tight; }
+.admin-toolbar { @apply flex min-w-0 flex-wrap items-center gap-2 rounded-lg border bg-card p-3; }
+.admin-placeholder { @apply rounded-lg border bg-card p-6 text-sm text-muted-foreground; }
+.admin-feedback { @apply mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-4 py-3 text-sm text-destructive; }
+
+.admin-status-strip {
+  @apply grid grid-cols-3 divide-x overflow-hidden rounded-lg border bg-card;
+}
+
+.admin-status-strip button {
+  @apply flex min-h-16 min-w-0 cursor-pointer flex-col items-start justify-center gap-0.5 px-3 py-2 text-left text-sm sm:px-4;
+}
+
+.admin-status-strip button:hover { background: var(--muted); }
+.admin-status-strip button[aria-pressed="true"] {
+  background: var(--secondary);
+  box-shadow: inset 0 -2px var(--primary);
+}
+.admin-status-strip button:focus-visible { outline-offset: -3px; }
+.admin-status-strip strong { @apply text-xl font-semibold leading-tight; }
+.admin-status-strip [data-status="online"] strong, .admin-online { color: var(--admin-online); }
+.admin-status-strip [data-status="offline"] strong, .admin-offline { color: var(--admin-offline); }
+.admin-shell .text-near { color: var(--admin-warning); }
+.admin-online, .admin-offline {
+  background: color-mix(in oklab, currentColor 10%, var(--card));
+}
+
+.admin-content [data-slot="table-head"] {
+  @apply border-b bg-background text-xs font-semibold text-muted-foreground;
+}
+
+.admin-content [data-slot="table-cell"] { font-variant-numeric: tabular-nums; }
+.admin-content [data-slot="card"] { min-width: 0; }
+.admin-content [data-slot="card"] h3 { @apply text-base font-semibold; }
+[data-slot="table-container"][tabindex]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  .admin-topbar :is(button, a[data-slot="button"]),
+  .admin-content :is(button[data-slot="button"], [data-slot="select-trigger"], summary),
+  .admin-navigation a { min-height: 44px; }
+  .admin-content button[aria-label]:has(> svg:only-child) { min-width: 44px; }
+}

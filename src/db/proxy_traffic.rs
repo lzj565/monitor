@@ -308,8 +308,8 @@ impl Db {
     }
 
     /// Books one complete Core snapshot atomically. Missing counters for a
-    /// currently configured user or inbound are zero; the first observation
-    /// establishes a baseline and contributes no historical Core bytes.
+    /// currently configured user are zero. Missing inbounds retain their baseline.
+    /// The first observation establishes a baseline without booking historical bytes.
     pub fn record_proxy_traffic(
         &self,
         node_id: i64,
@@ -324,11 +324,13 @@ impl Db {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         reset_due_user_traffic(&tx, now)?;
-        let proxy_ids = {
+        let proxy_counters = {
             let mut stmt = tx.prepare(
-                "SELECT id FROM proxies WHERE node_id=?1 AND enabled=1 AND protocol IN ('vless','hysteria2','snell') ORDER BY id",
+                "SELECT id,last_inbound_uplink_counter,last_inbound_downlink_counter FROM proxies WHERE node_id=?1 AND enabled=1 AND protocol IN ('vless','hysteria2','snell') ORDER BY id",
             )?;
-            let rows = stmt.query_map([node_id], |r| r.get::<_, i64>(0))?;
+            let rows = stmt.query_map([node_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?))
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let configured_users = {
@@ -345,18 +347,21 @@ impl Db {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
-        let mut inbound_total = ProxyTrafficCounter::default();
-        for proxy_id in proxy_ids {
-            let tag = format!("proxy-{proxy_id}");
-            let reading = inbounds.get(&tag).copied().unwrap_or_default();
-            inbound_total.uplink = inbound_total
-                .uplink
-                .checked_add(reading.uplink)
-                .context("inbound uplink total exceeds SQLite integer range")?;
-            inbound_total.downlink = inbound_total
-                .downlink
-                .checked_add(reading.downlink)
-                .context("inbound downlink total exceeds SQLite integer range")?;
+        let mut inbound_delta = ProxyTrafficCounter::default();
+        for (proxy_id, last_up, last_down) in proxy_counters {
+            let Some(reading) = inbounds.get(&format!("proxy-{proxy_id}")) else {
+                continue;
+            };
+            inbound_delta.uplink = inbound_delta.uplink
+                .checked_add(counter_delta(reading.uplink, last_up))
+                .context("inbound uplink delta exceeds SQLite integer range")?;
+            inbound_delta.downlink = inbound_delta.downlink
+                .checked_add(counter_delta(reading.downlink, last_down))
+                .context("inbound downlink delta exceeds SQLite integer range")?;
+            tx.execute(
+                "UPDATE proxies SET last_inbound_uplink_counter=?2,last_inbound_downlink_counter=?3 WHERE id=?1",
+                params![proxy_id, reading.uplink, reading.downlink],
+            )?;
         }
 
         for (user_id, username) in configured_users {
@@ -390,32 +395,23 @@ impl Db {
             )?;
         }
 
-        let previous: Option<(i64, i64, Option<i64>, Option<i64>)> = tx
+        let (up, down): (i64, i64) = tx
             .query_row(
-                "SELECT uplink_bytes,downlink_bytes,last_uplink_counter,last_downlink_counter
-                 FROM proxy_node_traffic WHERE node_id=?1",
+                "SELECT uplink_bytes,downlink_bytes FROM proxy_node_traffic WHERE node_id=?1",
                 [node_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
-        let (total_up, total_down) = match previous {
-            Some((up, down, last_up, last_down)) => (
-                up.checked_add(counter_delta(inbound_total.uplink, last_up))
-                    .context("node uplink total exceeds SQLite integer range")?,
-                down.checked_add(counter_delta(inbound_total.downlink, last_down))
-                    .context("node downlink total exceeds SQLite integer range")?,
-            ),
-            None => (0, 0),
-        };
+            .optional()?
+            .unwrap_or_default();
+        let total_up = up.checked_add(inbound_delta.uplink).context("node uplink total exceeds SQLite integer range")?;
+        let total_down = down.checked_add(inbound_delta.downlink).context("node downlink total exceeds SQLite integer range")?;
         tx.execute(
-            "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_uplink_counter,
-                                             last_downlink_counter,last_seen_at,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?6)
+            "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_seen_at,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?4,?4)
              ON CONFLICT(node_id) DO UPDATE SET uplink_bytes=excluded.uplink_bytes,
-                 downlink_bytes=excluded.downlink_bytes,last_uplink_counter=excluded.last_uplink_counter,
-                 last_downlink_counter=excluded.last_downlink_counter,last_seen_at=excluded.last_seen_at,
+                 downlink_bytes=excluded.downlink_bytes,last_seen_at=excluded.last_seen_at,
                  updated_at=excluded.updated_at",
-            params![node_id, total_up, total_down, inbound_total.uplink, inbound_total.downlink, now],
+            params![node_id, total_up, total_down, now],
         )?;
         tx.commit()?;
         Ok(())

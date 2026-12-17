@@ -350,7 +350,7 @@ function UsersPage({ nodes, search }: { nodes: Node[]; search: string }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="admin-toolbar justify-end">
         <div className="mr-auto flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <AdminSearchInput value={query} onChange={setQuery} placeholder="搜索用户、节点或代理" />
           <StatusFilter value={status} onChange={setStatus} labels={[["all", "全部状态"], ["enabled", "已启用"], ["disabled", "已停用"], ["expired", "已过期"]]} />
@@ -359,7 +359,7 @@ function UsersPage({ nodes, search }: { nodes: Node[]; search: string }) {
       </div>
       {trafficError && <p role="alert" className="text-sm text-destructive">业务流量读取失败：{trafficError}</p>}
       <Card className="overflow-x-auto p-0">
-        <Table>
+        <Table scrollLabel="用户列表">
           <TableHeader className="bg-muted/50"><TableRow>
             <TableHead className="w-[7%] px-4">ID</TableHead>
             <TableHead className="w-[19%] px-4">用户名</TableHead>

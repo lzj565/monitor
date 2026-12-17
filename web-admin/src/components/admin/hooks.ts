@@ -11,9 +11,15 @@ export const unresolvedOf = (s: Settings | null): string[] =>
 // Two pages write settings, and each loads only what it displays.
 export function useSettings(quiet = false) {
   const [s, setS] = useState<Settings | null>(null)
-  useEffect(() => { api<Settings>("/settings").then(setS).catch((e: Error) => quiet || toast.error(e.message)) }, [quiet])
+  const [error, setError] = useState("")
+  const reload = useCallback(() => {
+    return api<Settings>("/settings").then((data) => { setS(data); setError("") }).catch((e: Error) => {
+      if (!quiet) setError(e.message)
+    })
+  }, [quiet])
+  useEffect(() => { void reload() }, [reload])
   return {
-    s,
+    s, error, reload,
     set: (k: string, v: string) => setS((old) => ({ ...(old ?? {}), [k]: v })),
     // Resolves to whether the hub took the patch; a failure is already toasted.
     save: async (patch: Record<string, string>, done = "已保存") => {
@@ -56,9 +62,12 @@ export type Versions = { hub: string; hub_latest: string; agent_latest: string; 
  */
 export function useVersions() {
   const [versions, setVersions] = useState<Versions | null>(null)
-  const load = useCallback(() => api<Versions>("/version").then(setVersions).catch(() => {}), [])
+  const [error, setError] = useState("")
+  const load = useCallback(() => {
+    return api<Versions>("/version").then((data) => { setVersions(data); setError("") }).catch((e: Error) => setError(e.message))
+  }, [])
   useEffect(() => { load() }, [load])
-  return { versions, reload: load }
+  return { versions, error, reload: load }
 }
 
 

@@ -1,3 +1,4 @@
+import { AdminLoadState } from "./Shared"
 import { useRef, useState } from "react"
 import { ChevronRight, Send, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -15,9 +16,9 @@ import { useSettings, siteIcons, unresolvedOf, zonesOf } from "./hooks"
 
 // `onSaved` refreshes what the header shows, the site name among it.
 export function SettingsTab({ onSaved }: { onSaved: () => void }) {
-  const { s, set, save } = useSettings()
+  const { s, set, save, error, reload } = useSettings()
   const iconPicker = useRef<HTMLInputElement>(null)
-  if (!s) return null
+  if (!s) return <AdminLoadState label="正在加载设置…" error={error} retry={reload} />
   const hubOffset = Number(s.timezone_offset ?? 0)
   const here = Intl.DateTimeFormat().resolvedOptions().timeZone
   const offZone = hubOffset !== browserOffset()
@@ -35,6 +36,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
   return (
     <div className="max-w-4xl space-y-4">
       <Card className="gap-4 p-4 sm:p-5">
+        <h2 className="font-semibold">站点与数据保留</h2>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="站点名称">
             <Input value={String(s.site_name ?? "")} onChange={(e) => set("site_name", e.target.value)} placeholder="Monitor" />
@@ -141,7 +143,8 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             />
           </Field>
         </div>
-        <div className="space-y-4">
+        <div className="space-y-4 border-t pt-4">
+          <h2 className="font-semibold">访问控制</h2>
           <SwitchRow
             label="开放公开状态页"
             hint="关闭后所有页面需登录"
@@ -324,9 +327,9 @@ export function OfflineNodes({ nodes, refresh }: { nodes: Node[]; refresh: () =>
 }
 
 export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void }) {
-  const { s, set, save } = useSettings()
+  const { s, set, save, error, reload } = useSettings()
   const [testing, setTesting] = useState(false)
-  if (!s) return null
+  if (!s) return <AdminLoadState label="正在加载设置…" error={error} retry={reload} />
   const text = (k: string) => String(s[k] ?? "")
   // A credential is sent only when something was typed: the field starts empty
   // because the hub never returns the stored value.

@@ -567,3 +567,12 @@ export function Segments<K extends string>({ label, options, value, onPick }: {
     </div>
   )
 }
+
+
+export function AdminLoadState({ label, error, retry }: { label: string; error?: string; retry?: () => void }) {
+  if (!error) return <p role="status" className="admin-placeholder">{label}</p>
+  return <div role="alert" className="admin-feedback">
+    <span>{error}</span>
+    {retry && <Button type="button" variant="outline" size="sm" onClick={retry}>重试</Button>}
+  </div>
+}

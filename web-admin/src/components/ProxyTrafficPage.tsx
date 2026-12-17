@@ -169,7 +169,7 @@ export function ProxyTrafficPage() {
 
   return <div className="space-y-5">
     <div className="flex items-center justify-between gap-3">
-      <h1 className="text-2xl font-semibold tracking-tight">流量统计</h1>
+      <h1 className="admin-title">流量统计</h1>
       <Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)} disabled={loading}>
         <RefreshCw className={loading ? "animate-spin" : undefined} /> 刷新
       </Button>
@@ -182,7 +182,7 @@ export function ProxyTrafficPage() {
       <StatCard label="近 60 秒采集用户" value={String(overview.active_users)} icon={Users} />
     </div>}
 
-    <div className="flex flex-wrap items-center gap-3">
+    <div className="admin-toolbar">
       <div role="group" aria-label="统计维度" className="flex gap-2">
         <Button size="sm" variant={view === "user" ? "default" : "outline"} aria-pressed={view === "user"} onClick={() => changeView("user")}>按用户</Button>
         <Button size="sm" variant={view === "node" ? "default" : "outline"} aria-pressed={view === "node"} onClick={() => changeView("node")}>按节点</Button>
@@ -196,7 +196,7 @@ export function ProxyTrafficPage() {
       <Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)}>重试</Button>
     </div>}
     <Card className="overflow-hidden p-0">
-      <Table className={view === "user" ? "min-w-[800px]" : "min-w-[680px]"} aria-label={view === "user" ? "用户流量" : "节点代理流量"}>
+      <Table scrollLabel="流量统计列表" className={view === "user" ? "min-w-[800px]" : "min-w-[680px]"} aria-label={view === "user" ? "用户流量" : "节点代理流量"}>
         <TableHeader><TableRow>
           <TableHead>{view === "user" ? "用户" : "节点及代理协议"}</TableHead>
           <TableHead className="text-right">上传</TableHead>

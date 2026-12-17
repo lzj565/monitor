@@ -1,3 +1,4 @@
+import { AdminLoadState } from "./Shared"
 import type { Versions } from "./hooks"
 import { useState } from "react"
 import { ChevronRight, Copy } from "lucide-react"
@@ -38,7 +39,8 @@ export function byVersion(nodes: Node[]): [string, Node[]][] {
  * The hub card names the release alone: how to take it depends on how the hub
  * was installed, script or container, which the hub cannot tell.
  */
-export function Update({ versions, reload, nodes, site, refusal }: {
+export function Update({ versions, error, reload, nodes, site, refusal }: {
+  error: string
   versions: Versions | null
   reload: () => void
   nodes: Node[]
@@ -46,7 +48,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
   refusal: string
 }) {
   const [saving, setSaving] = useState(false)
-  if (!versions) return null
+  if (!versions) return <AdminLoadState label="正在检查版本…" error={error} retry={reload} />
   const outdated = outdatedAgents(nodes, versions.agent_latest)
   const offline = outdated.filter((n) => !n.online).length
   const upgrade = refusal ? "" : upgradeCommand(site)
@@ -77,7 +79,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
 
       <Card className="gap-4 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">hub</h3>
+          <h3 className="text-sm font-medium">Hub</h3>
           <div className="flex items-center gap-3">
             <VersionPair current={versions.hub} latest={versions.hub_latest} />
             {behind(versions.hub, versions.hub_latest) && (
@@ -93,7 +95,7 @@ export function Update({ versions, reload, nodes, site, refusal }: {
 
       <Card className="gap-4 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">agent</h3>
+          <h3 className="text-sm font-medium">Agent</h3>
           <span className="text-xs text-muted-foreground">
             {versions.agent_latest
               ? outdated.length

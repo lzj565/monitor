@@ -2986,3 +2986,74 @@ fn snell_migration_preserves_effective_keys() {
     assert_eq!(crate::proxy::snell_version(&migrated), 5);
     assert_eq!(db.proxy(custom).unwrap().unwrap().config, custom_config);
 }
+
+fn report_inbound_counters(db: &Db, node_id: i64, counters: &[(i64, i64)]) -> i64 {
+    let inbounds = counters
+        .iter()
+        .map(|&(id, uplink)| (format!("proxy-{id}"), ProxyTrafficCounter { uplink, downlink: uplink }))
+        .collect();
+    db.record_proxy_traffic(node_id, &HashMap::new(), &inbounds, 123).unwrap();
+    let row = db.proxy_node_traffic().unwrap().into_iter().find(|row| row.node_id == node_id).unwrap();
+    assert_eq!(row.uplink_bytes, row.downlink_bytes);
+    row.uplink_bytes
+}
+
+#[test]
+fn node_traffic_tracks_each_inbound_across_configuration_and_counter_changes() {
+    let db = db();
+    let source = node(&db, 1);
+    let target = node(&db, 2);
+    let mut first_draft = proxy_draft("first", true);
+    first_draft.enabled = true;
+    let first = db.create_proxy(source, &first_draft).unwrap().unwrap();
+    let mut second_draft = proxy_draft("second", true);
+    second_draft.enabled = true;
+    second_draft.port = first_draft.port + 1;
+    let second = db.create_proxy(source, &second_draft).unwrap().unwrap();
+
+    assert_eq!(report_inbound_counters(&db, source, &[(first, 100), (second, 200)]), 0);
+    db.delete_proxy(second).unwrap();
+    assert_eq!(report_inbound_counters(&db, source, &[(first, 110)]), 10);
+    let third = db.create_proxy(source, &second_draft).unwrap().unwrap();
+    assert_eq!(report_inbound_counters(&db, source, &[(third, 500)]), 10);
+    assert_eq!(report_inbound_counters(&db, source, &[(first, 120), (third, 503)]), 23);
+    assert_eq!(report_inbound_counters(&db, source, &[(first, 3), (third, 506)]), 29);
+
+    db.reset_proxy_node_traffic(source, 124).unwrap();
+    assert_eq!(report_inbound_counters(&db, source, &[(first, 8)]), 5);
+    db.update_proxy(first, Some(target), &first_draft).unwrap().unwrap();
+    assert_eq!(report_inbound_counters(&db, target, &[(first, 600)]), 0);
+    assert_eq!(report_inbound_counters(&db, target, &[(first, 607)]), 7);
+}
+
+#[test]
+fn node_traffic_keeps_totals_when_opening_or_restoring_v34() {
+    let scratch = Scratch::new();
+    let source = Db::open(&scratch.0).unwrap();
+    let node_id = node(&source, 1);
+    let mut draft = proxy_draft("old", true);
+    draft.enabled = true;
+    let proxy_id = source.create_proxy(node_id, &draft).unwrap().unwrap();
+    source.conn().execute(
+        "INSERT INTO proxy_node_traffic(node_id,uplink_bytes,downlink_bytes,last_uplink_counter,
+            last_downlink_counter,created_at,updated_at) VALUES(?1,50,50,300,300,1,1)",
+        [node_id],
+    ).unwrap();
+    source.conn().execute_batch(
+        "ALTER TABLE proxies DROP COLUMN last_inbound_uplink_counter;
+         ALTER TABLE proxies DROP COLUMN last_inbound_downlink_counter;
+         PRAGMA user_version=34;",
+    ).unwrap();
+    let backup = format!("{}.copy", scratch.0);
+    source.backup_into(&backup).unwrap();
+    drop(source);
+
+    let reopened = Db::open(&scratch.0).unwrap();
+    let restored = db();
+    restored.check_backup(&backup).unwrap();
+    restored.restore_from(&backup).unwrap();
+    for database in [&reopened, &restored] {
+        assert_eq!(report_inbound_counters(database, node_id, &[(proxy_id, 400)]), 50);
+        assert_eq!(report_inbound_counters(database, node_id, &[(proxy_id, 408)]), 58);
+    }
+}

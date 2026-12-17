@@ -201,6 +201,8 @@ CREATE TABLE IF NOT EXISTS proxies (
   flow TEXT NOT NULL DEFAULT '',
   config TEXT NOT NULL DEFAULT '{}',
   sort INTEGER NOT NULL DEFAULT 0,
+  last_inbound_uplink_counter INTEGER CHECK (last_inbound_uplink_counter >= 0),
+  last_inbound_downlink_counter INTEGER CHECK (last_inbound_downlink_counter >= 0),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -289,7 +291,7 @@ CREATE TABLE IF NOT EXISTS proxy_node_traffic (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-pub(super) const SCHEMA_VERSION: i64 = 34;
+pub(super) const SCHEMA_VERSION: i64 = 35;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -745,6 +747,14 @@ pub(super) fn migrate(conn: &Connection, from: i64) -> Result<()> {
                 }
             }
         }
+    }
+    if from < 35 {
+        add_column(&tx, "proxies", "last_inbound_uplink_counter INTEGER CHECK (last_inbound_uplink_counter >= 0)")?;
+        add_column(&tx, "proxies", "last_inbound_downlink_counter INTEGER CHECK (last_inbound_downlink_counter >= 0)")?;
+        tx.execute_batch(
+            "UPDATE proxies SET last_inbound_uplink_counter=NULL,last_inbound_downlink_counter=NULL;
+             UPDATE proxy_node_traffic SET last_uplink_counter=NULL,last_downlink_counter=NULL;",
+        )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;

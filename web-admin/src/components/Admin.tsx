@@ -1,5 +1,6 @@
+import { AdminResourcesProvider } from "@/components/AdminResources"
 import { useState } from "react"
-import { Activity, ArrowUpCircle, Bell, ChevronDown, Database, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
+import { Activity, ArrowUpCircle, Bell, Menu, Database, Network, Palette, Radio, Server, Settings, Shield, Users } from "lucide-react"
 import { behind, outdatedAgents, type Node } from "@/lib/api"
 import { useVersions } from "./admin/hooks"
 import { lazy, Suspense } from "react"
@@ -41,34 +42,41 @@ export function Admin({
   site,
   refusal,
   reloadMe,
+  nodeError,
 }: {
   path: string
   search: string
   go: (to: string) => void
-  nodes: Node[]
+  nodeError: string | null
+  nodes: Node[] | null
   refresh: () => void
   site: string
   refusal: string
   reloadMe: () => void
 }) {
-  const { versions, reload } = useVersions()
+  const { versions, error: versionError, reload } = useVersions()
   const [menuOpen, setMenuOpen] = useState(false)
   const current = ADMIN_SECTIONS.find((section) => section.path === path) ?? ADMIN_SECTIONS[0]
   // One dot for both; the page separates them. Absent when switched off on that
   // page, or when the lookup failed and the page has nothing to say.
   const updates =
     !!versions?.notice
-    && (behind(versions.hub, versions.hub_latest) || outdatedAgents(nodes, versions.agent_latest).length > 0)
+    && (behind(versions.hub, versions.hub_latest) || outdatedAgents(nodes ?? [], versions.agent_latest).length > 0)
   return (
-    <div className="flex flex-col gap-6 md:flex-row">
-      <div className="min-w-0 md:w-40 md:shrink-0">
+    <div className="admin-layout">
+      <div className="admin-sidebar" onKeyDown={(event) => {
+        if (event.key === "Escape" && menuOpen) {
+          setMenuOpen(false)
+          event.currentTarget.querySelector("button")?.focus()
+        }
+      }}>
         <button type="button" aria-controls="admin-navigation" aria-expanded={menuOpen}
           onClick={() => setMenuOpen(!menuOpen)}
-          className="flex min-h-11 w-full items-center justify-between rounded-lg border bg-card px-3 text-sm font-medium md:hidden">
-          {current.label} <ChevronDown className="size-4" />
+          className="admin-menu-toggle">
+          <span className="flex items-center gap-2"><Menu className="size-4" /> 菜单</span><span>{current.label}</span>
         </button>
         <nav id="admin-navigation" aria-label="管理后台"
-          className={`mt-2 rounded-lg border bg-card p-2 md:mt-0 md:block ${menuOpen ? "block" : "hidden"}`}>
+          className="admin-navigation" data-open={menuOpen}>
           {[
             { label: "资源", sections: ADMIN_SECTIONS.slice(0, 3) },
             { label: "监测", sections: ADMIN_SECTIONS.slice(3, 6) },
@@ -77,23 +85,30 @@ export function Admin({
             <div key={label} className="flex flex-col gap-0.5 border-b py-2 first:pt-0 last:border-0 last:pb-0">
               <p className="px-2 py-1 text-xs text-muted-foreground">{label}</p>
               {sections.map(({ path: to, label, icon: Icon }) => (
-                <button key={to} type="button" aria-current={path === to ? "page" : undefined}
-                  onClick={() => { setMenuOpen(false); go(to) }}
-                  className="flex min-h-11 items-center gap-2 rounded-md border-s-2 border-transparent px-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-secondary aria-[current=page]:font-semibold aria-[current=page]:text-foreground md:min-h-9">
+                <a key={to} href={to} aria-current={current.path === to ? "page" : undefined}
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                    event.preventDefault()
+                    setMenuOpen(false)
+                    if (path !== to || search) { go(to); window.scrollTo(0, 0) }
+                    document.getElementById("admin-content")?.focus({ preventScroll: true })
+                  }}
+                  className="flex min-h-11 items-center gap-2 rounded-md border-s-2 border-transparent px-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-secondary aria-[current=page]:font-semibold aria-[current=page]:text-foreground lg:min-h-9">
                   <Icon className="size-4" /> {label}
                   {to === "/admin/update" && updates && <span className="ml-auto size-1.5 rounded-full bg-primary" role="img" aria-label="有新版本" />}
-                </button>
+                </a>
               ))}
             </div>
           ))}
         </nav>
       </div>
 
-      <div className="min-w-0 flex-1">
-        {path !== "/admin/nodes" && path !== "/admin/traffic" && (
-          <h1 className="mb-4 text-2xl font-semibold tracking-tight">{current.label}</h1>
+      <main id="admin-content" tabIndex={-1} className="admin-content">
+        {nodeError && <div role="alert" className="admin-feedback"><span>{nodes && !nodeError.includes("上次") ? "正在显示上次取得的节点数据。 " : ""}{nodeError}</span><button type="button" onClick={refresh} className="underline underline-offset-4">重试</button></div>}
+        {(!nodes || (current.path !== "/admin/nodes" && current.path !== "/admin/traffic")) && (
+          <h1 className="admin-title">{current.label}</h1>
         )}
-        <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">加载中…</p>}>
+        {nodes ? <AdminResourcesProvider nodes={nodes}><Suspense fallback={<p role="status" className="admin-placeholder">加载中…</p>}>
         {path === "/admin/traffic" ? (
           <ProxyTrafficPage />
         ) : path === "/admin/proxies" ? (
@@ -113,12 +128,12 @@ export function Admin({
         ) : path === "/admin/settings" ? (
           <SettingsTab onSaved={reloadMe} />
         ) : path === "/admin/update" ? (
-          <Update versions={versions} reload={reload} nodes={nodes} site={site} refusal={refusal} />
+          <Update versions={versions} error={versionError} reload={reload} nodes={nodes} site={site} refusal={refusal} />
         ) : (
           <Nodes nodes={nodes} refresh={refresh} site={site} refusal={refusal} />
         )}
-        </Suspense>
-      </div>
+        </Suspense></AdminResourcesProvider> : !nodeError && <p role="status" className="admin-placeholder">正在加载节点…</p>}
+      </main>
     </div>
   )
 }

@@ -337,7 +337,7 @@ function ProxyPage({ nodes, search, go }: { nodes: Node[]; site: string; refusal
 
   return (
     <div className="space-y-4">
-      <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap" aria-label="代理筛选与操作">
+      <div className="admin-toolbar" role="group" aria-label="代理筛选与操作">
         <Select value={typeFilter} onValueChange={changeTypeFilter}><SelectTrigger className="w-28 shrink-0" aria-label="按代理类型筛选"><SelectValue /></SelectTrigger><SelectContent position="popper"><SelectItem value="all">全部类型</SelectItem><SelectItem value="snell">Snell</SelectItem><SelectItem value="hysteria2">HY2</SelectItem><SelectItem value="vless">VLESS Reality</SelectItem><SelectItem value="external">外部代理</SelectItem></SelectContent></Select>
         <AdminSearchInput className="min-w-40 flex-1 basis-40" value={query} onChange={setQuery} placeholder="搜索代理名称、地址或节点" />
         <Select value={typeFilter === "external" ? "all" : nodeFilter} onValueChange={setNodeFilter} disabled={typeFilter === "external"}>
@@ -356,7 +356,7 @@ function ProxyPage({ nodes, search, go }: { nodes: Node[]; site: string; refusal
 
       {showInternal && orderError && <p role="alert" className="text-sm text-destructive">读取排序失败：{orderError}<Button variant="link" onClick={() => setOrderRevision((v) => v + 1)}>重试</Button></p>}
       <Card className="overflow-x-auto p-0">
-        <Table className="table-auto min-w-max">
+        <Table scrollLabel="代理列表" className="table-auto min-w-max">
           <TableHeader className="bg-muted/50">
             <TableRow>
               <TableHead className="w-10 px-2" aria-label="排序" />

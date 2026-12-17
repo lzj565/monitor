@@ -1,3 +1,4 @@
+import { AdminLoadState } from "./Shared"
 import { useEffect, useRef, useState } from "react"
 import { Download, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -30,6 +31,7 @@ export const DB_ROWS: [string, string][] = [
 
 export function Data() {
   const [info, setInfo] = useState<DbInfo | null>(null)
+  const [error, setError] = useState("")
   const [busy, setBusy] = useState("")
   const [confirm, setConfirm] = useState<"vacuum" | null>(null)
   const [pending, setPending] = useState<File | null>(null)
@@ -40,7 +42,9 @@ export function Data() {
   const abort = useRef<AbortController | null>(null)
   const picker = useRef<HTMLInputElement>(null)
 
-  const load = () => api<DbInfo>("/db").then(setInfo).catch((e: Error) => toast.error(e.message))
+  const load = () => {
+    return api<DbInfo>("/db").then((data) => { setInfo(data); setError("") }).catch((e: Error) => setError(e.message))
+  }
   useEffect(() => { load() }, [])
 
   async function vacuum() {
@@ -80,7 +84,7 @@ export function Data() {
 
   // `sent` counts acknowledged chunks, so the last one is in flight from here on.
   const applying = busy === "restore" && !!pending && sent + CHUNK >= pending.size
-  if (!info) return null
+  if (!info) return <AdminLoadState label="正在读取数据库信息…" error={error} retry={load} />
   const stat = (label: string, value: string, className = "") => (
     <div key={label} className={className}>
       <div className="text-xs text-muted-foreground">{label}</div>
@@ -126,7 +130,7 @@ export function Data() {
 
       <Card className="gap-4 p-4 sm:p-5">
         <div>
-          <h3 className="text-sm font-medium">备份</h3>
+          <h3 className="text-sm font-medium">备份与恢复</h3>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             导出的是整个数据库，含节点凭证与登录密码哈希，请当作密钥保管。恢复会用备份文件整体覆盖当前数据，当前节点、设置、历史全部作废，其它设备需要重新登录。
             <br />

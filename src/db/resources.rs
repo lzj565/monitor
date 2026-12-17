@@ -141,7 +141,10 @@ impl Db {
         }
         tx.execute(
             "UPDATE proxies SET node_id=?2,name=?3,include_node_name=?4,protocol=?5,address_type=?6,address=?7,port=?8,
-                                enabled=?9,flow=COALESCE(?10,flow),config=?11,updated_at=?12 WHERE id=?1",
+                                enabled=?9,flow=COALESCE(?10,flow),config=?11,updated_at=?12,
+                                last_inbound_uplink_counter=CASE WHEN node_id=?2 AND protocol=?5 AND enabled=?9 THEN last_inbound_uplink_counter END,
+                                last_inbound_downlink_counter=CASE WHEN node_id=?2 AND protocol=?5 AND enabled=?9 THEN last_inbound_downlink_counter END
+             WHERE id=?1",
             params![
                 id,
                 node_id,

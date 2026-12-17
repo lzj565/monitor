@@ -153,10 +153,10 @@ export function Ping({ nodes }: { nodes: Node[] }) {
     }
   }
 
-  if (!tasks) return null
+  if (!tasks) return <p role="status" className="admin-placeholder">正在加载监控任务…</p>
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="admin-toolbar justify-between">
         <Segments
           label="视图"
           value={view}
@@ -169,7 +169,7 @@ export function Ping({ nodes }: { nodes: Node[] }) {
       </div>
 
       {view === "node" ? <PingByNode nodes={nodes} tasks={tasks} reload={load} /> : <Card className="overflow-x-auto p-0">
-        <Table>
+        <Table scrollLabel="监控任务列表">
           <TableHeader>
             <TableRow>
               <TableHead className="w-[22%]">名称</TableHead>

@@ -1,3 +1,4 @@
+import { AdminLoadState } from "./Shared"
 import { useCallback, useEffect, useState } from "react"
 import { Trash2 } from "lucide-react"
 import { toast } from "sonner"
@@ -75,12 +76,12 @@ export function Sessions({ rows, reload }: { rows: Session[]; reload: () => void
 }
 
 export function Security({ site }: { site: string }) {
-  const { s, set, save } = useSettings()
+  const { s, set, save, error, reload } = useSettings()
   const sessions = useSessions()
   const [password, setPassword] = useState("")
   // Drawn once both have arrived, so the list does not land late above the
   // cards and push them down.
-  if (!s || !sessions.rows) return null
+  if (!s || !sessions.rows) return <AdminLoadState label="正在加载安全设置…" error={error} retry={reload} />
   const callback = `${site}/api/auth/github/callback`
 
   return (

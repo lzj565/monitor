@@ -1,3 +1,4 @@
+import { AdminLoadState } from "./Shared"
 import { useEffect, useRef, useState } from "react"
 import { Palette, Download, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
@@ -291,9 +292,74 @@ export function Themes() {
     }
   }
 
-  if (!themes) return null
+  if (!themes) return <AdminLoadState label="正在加载主题…" />
   return (
     <div className="space-y-4">
+      {/* items-start：有预览图和没有的卡片不该为了等高而留白 */}
+      <div className="grid items-start gap-3 sm:grid-cols-2">
+        {[...themes].sort((a, b) => Number(b.selected) - Number(a.selected)).map((theme) => (
+          // Name, description and author come from the theme's manifest: a run
+          // without spaces wraps anywhere instead of widening the card.
+          <Card key={theme.short} className="gap-4 p-5 wrap-anywhere">
+            {/* 缩略图被压到卡片那点宽度，比例不是 16:9 的还会被 object-cover
+                裁掉边，所以图本身要能点开看原尺寸——就地开一个对话框，不跳走。 */}
+            {theme.preview && (
+              <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(theme)}>
+                <img
+                  src={`/api/themes/${theme.short}/preview`}
+                  alt={`${theme.name} 预览图`}
+                  className="aspect-video w-full rounded-md border object-cover object-top"
+                />
+              </button>
+            )}
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-baseline gap-2">
+                  <h3 className="font-medium">{theme.name}</h3>
+                  {theme.selected && <Badge>当前</Badge>}
+                  {theme.builtin && <Badge variant="secondary" className="font-normal">内置</Badge>}
+                </div>
+                <p className="mt-1 text-sm text-muted-foreground">{theme.description}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <Button size="sm" variant={theme.selected ? "secondary" : "default"} disabled={theme.selected} onClick={() => select(theme.short)}>
+                  {theme.selected ? "使用中" : "使用"}
+                </Button>
+                {configFields(theme.config).length > 0 && (
+                  <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => configure(theme)}>
+                    <SlidersHorizontal />
+                  </Button>
+                )}
+                {updatable(theme) && (
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    title="从 GitHub 更新"
+                    aria-label="从 GitHub 更新"
+                    disabled={!!busy}
+                    onClick={() => update(theme)}
+                  >
+                    <RefreshCw className={busy === `update:${theme.short}` ? "animate-spin" : ""} />
+                  </Button>
+                )}
+                {/* The built-in theme is served from the binary and has no
+                    directory to delete -- it is also the fallback everything
+                    else lands on. */}
+                {!theme.builtin && (
+                  <Button size="icon" variant="ghost" title="删除主题" aria-label="删除主题" disabled={!!busy} onClick={() => setDoomed(theme)}>
+                    <Trash2 />
+                  </Button>
+                )}
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {theme.author} · {theme.version}
+              {theme.url && <> · <a className="hover:underline" href={theme.url} target="_blank" rel="noreferrer">源码</a></>}
+            </p>
+          </Card>
+        ))}
+      </div>
+
       <Card className="gap-4 p-5">
         <div>
           <div className="flex items-center gap-1.5">
@@ -358,71 +424,6 @@ export function Themes() {
           />
         </form>
       </Card>
-
-      {/* items-start：有预览图和没有的卡片不该为了等高而留白 */}
-      <div className="grid items-start gap-3 sm:grid-cols-2">
-        {themes.map((theme) => (
-          // Name, description and author come from the theme's manifest: a run
-          // without spaces wraps anywhere instead of widening the card.
-          <Card key={theme.short} className="gap-4 p-5 wrap-anywhere">
-            {/* 缩略图被压到卡片那点宽度，比例不是 16:9 的还会被 object-cover
-                裁掉边，所以图本身要能点开看原尺寸——就地开一个对话框，不跳走。 */}
-            {theme.preview && (
-              <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(theme)}>
-                <img
-                  src={`/api/themes/${theme.short}/preview`}
-                  alt={`${theme.name} 预览图`}
-                  className="aspect-video w-full rounded-md border object-cover object-top"
-                />
-              </button>
-            )}
-            <div className="flex items-start gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-baseline gap-2">
-                  <h3 className="font-medium">{theme.name}</h3>
-                  {theme.selected && <Badge>当前</Badge>}
-                  {theme.builtin && <Badge variant="secondary" className="font-normal">内置</Badge>}
-                </div>
-                <p className="mt-1 text-sm text-muted-foreground">{theme.description}</p>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <Button size="sm" variant={theme.selected ? "secondary" : "default"} disabled={theme.selected} onClick={() => select(theme.short)}>
-                  {theme.selected ? "使用中" : "使用"}
-                </Button>
-                {configFields(theme.config).length > 0 && (
-                  <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => configure(theme)}>
-                    <SlidersHorizontal />
-                  </Button>
-                )}
-                {updatable(theme) && (
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    title="从 GitHub 更新"
-                    aria-label="从 GitHub 更新"
-                    disabled={!!busy}
-                    onClick={() => update(theme)}
-                  >
-                    <RefreshCw className={busy === `update:${theme.short}` ? "animate-spin" : ""} />
-                  </Button>
-                )}
-                {/* The built-in theme is served from the binary and has no
-                    directory to delete -- it is also the fallback everything
-                    else lands on. */}
-                {!theme.builtin && (
-                  <Button size="icon" variant="ghost" title="删除主题" aria-label="删除主题" disabled={!!busy} onClick={() => setDoomed(theme)}>
-                    <Trash2 />
-                  </Button>
-                )}
-              </div>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {theme.author} · {theme.version}
-              {theme.url && <> · <a className="hover:underline" href={theme.url} target="_blank" rel="noreferrer">源码</a></>}
-            </p>
-          </Card>
-        ))}
-      </div>
 
       {/* 原图，不是卡片上那张裁过的：宽度给到 4xl，高度让 80vh 兜住，
           object-contain 保证整张都在框里而不是被切一刀。 */}
